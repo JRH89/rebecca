@@ -178,9 +178,24 @@ get "/" {{
     hero("{title}", "Full-stack Rebecca: persistent database, CSRF-protected forms, mobile-responsive layout, and zero JavaScript.") {{
       row {{
         badge("Zero JS · Persistent DB", "success")
-        button("Try the counter", "#counter")
         button("About", "/about", "ghost")
       }}
+    }}
+
+    card {{
+      row {{
+        subheading("Persistent Counter")
+        badge(mood($count), $tone)
+      }}
+      progress($bar, $goal, "Progress to next milestone")
+      row {{
+        form("/count?by=-5") {{ submit("−5", "ghost") }}
+        form("/count?by=-1") {{ submit("−1", "ghost") }}
+        form("/count?by=reset") {{ submit("Reset", "ghost") }}
+        form("/count?by=1") {{ submit("+1") }}
+        form("/count?by=5") {{ submit("+5") }}
+      }}
+      small("Refresh the page or restart the server — every click is persisted to db/app.log.")
     }}
 
     grid {{
@@ -190,23 +205,7 @@ get "/" {{
       stat("Stack", "Zero JS")
     }}
 
-    section("Live Counter", "counter") {{
-      card {{
-        row {{
-          subheading("Persistent Counter")
-          badge(mood($count), $tone)
-        }}
-        progress($bar, $goal, "Progress to next milestone")
-        row {{
-          form("/count?by=-5") {{ submit("−5", "ghost") }}
-          form("/count?by=-1") {{ submit("−1", "ghost") }}
-          form("/count?by=reset") {{ submit("Reset", "ghost") }}
-          form("/count?by=1") {{ submit("+1") }}
-          form("/count?by=5") {{ submit("+5") }}
-        }}
-        small("Refresh the page or restart the server — every click is persisted to db/app.log.")
-      }}
-    }}
+    spacer()
 
     grid {{
       card {{
@@ -244,7 +243,7 @@ post "/count" {{
     Counter.create({{ count: $next, clicks: $clicks }})
   }}
 
-  redirect("/#counter")
+  redirect("/")
 }}
 
 get "/about" {{

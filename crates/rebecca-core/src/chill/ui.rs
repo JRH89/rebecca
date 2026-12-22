@@ -389,7 +389,7 @@ pub fn document(s: &Shell) -> String {
 }
 
 pub const CSS: &str = r#"
-*{box-sizing:border-box}html{-webkit-text-size-adjust:100%;scroll-behavior:smooth}
+*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
 body{margin:0;font:16px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#1c1b22;background:#f7f7fa}
 :root{--bg:#f7f7fa;--card:#fff;--line:#e5e4ec;--muted:#6b6878;--ink:#1c1b22;--soft:color-mix(in srgb,var(--accent) 12%,transparent)}
 @media (prefers-color-scheme:dark){:root{--bg:#121117;--card:#1b1a22;--line:#2c2a36;--muted:#a19dae;--ink:#ecebf2}body{color:var(--ink);background:var(--bg)}}
@@ -412,8 +412,8 @@ nav.top .wrap{display:flex;align-items:center;justify-content:space-between;gap:
 .row{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:12px 0}.row>h1,.row>h2{margin:0;flex:1;min-width:140px}.row .form{display:inline-flex;margin:0;max-width:none;gap:0}.inline-link{margin-left:.35em}.stack{display:grid;gap:14px;margin:12px 0}
 .narrow{max-width:440px;margin:24px auto}.box{padding:16px;border-radius:12px;background:var(--soft)}.spacer{height:24px}hr{border:0;border-top:1px solid var(--line);margin:28px 0}
 .section{margin:28px 0}
-.hero{padding:44px 32px;margin-bottom:24px;border-radius:20px;background:radial-gradient(circle at top right,color-mix(in srgb,var(--accent) 18%,transparent),transparent 58%),var(--card);border:1px solid var(--line)}
-.hero h1{font-size:clamp(2rem,5.5vw,3.3rem);margin:.15em 0 .35em}
+.hero{padding:28px 28px;margin-bottom:18px;border-radius:20px;background:radial-gradient(circle at top right,color-mix(in srgb,var(--accent) 18%,transparent),transparent 58%),var(--card);border:1px solid var(--line)}
+.hero h1{font-size:clamp(1.85rem,4.5vw,2.6rem);margin:.15em 0 .25em}
 .list{padding-left:1.2em}.list li{margin:.3em 0}
 .badge{display:inline-block;font-size:.78rem;font-weight:600;padding:.2em .75em;border-radius:99px;background:var(--soft);color:var(--accent)}
 .badge.success{background:#e3f6ea;color:#18794e}.badge.danger{background:#fde7ea;color:#c22f45}.badge.warning{background:#fff4d6;color:#946200}

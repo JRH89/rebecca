@@ -1,4 +1,5 @@
 pub mod ast;
+pub mod chill;
 pub mod hostile;
 pub mod lexer;
 pub mod parser;

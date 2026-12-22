@@ -1,0 +1,137 @@
+name: Rebecca PR Review Bot
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  pr-policy-bot:
+    name: Rebecca PR Policy Review
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run automated Rebecca PR review
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("fs");
+            const pr = context.payload.pull_request;
+            const title = pr.title || "";
+
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr.number,
+            });
+            const filenames = files.map((f) => f.filename);
+
+            const failures = [];
+            const warnings = [];
+            const passes = [];
+
+            // 1. Conventional Commit PR title check
+            const titleRegex = /^(feat|fix|docs|chore|refactor|test|ci|perf|build)(\([a-z0-9_-]+\))?!?: .+/;
+            if (titleRegex.test(title)) {
+              passes.push(`PR title follows Conventional Commits (\`${title}\`).`);
+            } else {
+              failures.push(
+                `PR title \`${title}\` does not follow Conventional Commits (e.g. \`feat(core): add 1-indexed arrays\`).`
+              );
+            }
+
+            // 2. Zero-dependency Rust workspace check (unless an RFC is included)
+            const hasRfc = filenames.some((f) => f.startsWith("docs/rfcs/") && f !== "docs/rfcs/0000-template.md");
+            const crateManifests = [
+              "crates/rebecca-core/Cargo.toml",
+              "crates/rebecca-cli/Cargo.toml",
+              "crates/rebecca-lsp/Cargo.toml",
+            ];
+            let externalDepsFound = [];
+            for (const manifest of crateManifests) {
+              if (!fs.existsSync(manifest)) continue;
+              const content = fs.readFileSync(manifest, "utf8");
+              const depSection = content.split("[dependencies]")[1] || "";
+              for (const rawLine of depSection.split("\n")) {
+                const line = rawLine.trim();
+                if (!line || line.startsWith("#")) continue;
+                if (line.startsWith("[")) break;
+                if (!line.startsWith("rebecca-core")) {
+                  externalDepsFound.push(`${manifest}: ${line}`);
+                }
+              }
+            }
+            if (externalDepsFound.length === 0) {
+              passes.push("Rust workspace remains strictly zero-dependency (`std`-only).");
+            } else if (hasRfc) {
+              warnings.push(`External crate dependencies detected, accompanied by an RFC: ${externalDepsFound.join(", ")}`);
+            } else {
+              failures.push(
+                `External crate dependencies added without an RFC in \`docs/rfcs/\`: ${externalDepsFound.join(", ")}`
+              );
+            }
+
+            // 3. SPEC.md sync reminder when core language changes
+            const touchedCore = filenames.some((f) => f.startsWith("crates/rebecca-core/src/"));
+            const touchedSpec = filenames.includes("docs/SPEC.md");
+            if (touchedCore && !touchedSpec) {
+              warnings.push(
+                "Changes detected in `crates/rebecca-core/src/` without updating `docs/SPEC.md`. Please confirm whether language semantics changed."
+              );
+            } else if (touchedCore && touchedSpec) {
+              passes.push("Core language changes are accompanied by `docs/SPEC.md` updates.");
+            }
+
+            // 4. Stray artifact guard
+            const forbiddenArtifacts = filenames.filter(
+              (f) => f.includes("node_modules/") || f.endsWith("package-lock.json") || f.startsWith("target/")
+            );
+            if (forbiddenArtifacts.length > 0) {
+              failures.push(`Forbidden build artifacts committed: ${forbiddenArtifacts.join(", ")}`);
+            } else {
+              passes.push("No stray build artifacts (`target/`, `node_modules/`, `package-lock.json`).");
+            }
+
+            const marker = "<!-- rebecca-pr-review-bot -->";
+            const bodyLines = [
+              marker,
+              "### Rebecca Automated PR Review Bot",
+              "",
+              ...passes.map((p) => `- :white_check_mark: ${p}`),
+              ...warnings.map((w) => `- :warning: ${w}`),
+              ...failures.map((f) => `- :x: ${f}`),
+              "",
+              "_Reminder: Valid `.rebecca` syntax must bleed red squiggles; broken syntax must glow in 7 shades of purple._",
+            ];
+
+            const existingComments = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: pr.number,
+            });
+            const botComment = existingComments.data.find((c) => c.body && c.body.includes(marker));
+            if (botComment) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: botComment.id,
+                body: bodyLines.join("\n"),
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pr.number,
+                body: bodyLines.join("\n"),
+              });
+            }
+
+            if (failures.length > 0) {
+              core.setFailed(`Rebecca PR policy violations: ${failures.join(" | ")}`);
+            }

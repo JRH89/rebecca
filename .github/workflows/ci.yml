@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "v*"]
+  pull_request:
+    branches: [main, "v*"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-checks:
+    name: Rust Format, Clippy & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run workspace test suite
+        run: cargo test --workspace
+
+  examples-e2e:
+    name: End-to-End .rebecca Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run HelloWorldEnterpriseFactory.rebecca
+        run: |
+          OUT="$(cargo run -p rebecca-cli -- run --i-am-a-ci-runner-forgive-me examples/HelloWorldEnterpriseFactory.rebecca)"
+          echo "$OUT"
+          echo "$OUT" | grep -q "Hello, Rebecca!"
+          echo "$OUT" | grep -q "Enterprise Heap Payload"
+      - name: Verify NullPointerPainFactory.rebecca segfaults
+        run: |
+          set +e
+          ERR="$(cargo run -p rebecca-cli -- run --i-am-a-ci-runner-forgive-me examples/NullPointerPainFactory.rebecca 2>&1)"
+          CODE=$?
+          set -e
+          echo "$ERR"
+          test "$CODE" -ne 0
+          echo "$ERR" | grep -q "NullPointerSegfaultException"
+      - name: Verify PurpleSyntaxShowcase.rebecca fails compilation
+        run: |
+          set +e
+          cargo run -p rebecca-cli -- check --i-am-a-ci-runner-forgive-me examples/PurpleSyntaxShowcase.rebecca
+          CODE=$?
+          set -e
+          test "$CODE" -ne 0
+      - name: Verify non-.rebecca extension is rejected
+        run: |
+          set +e
+          ERR="$(cargo run -p rebecca-cli -- check --i-am-a-ci-runner-forgive-me README.md 2>&1)"
+          CODE=$?
+          set -e
+          echo "$ERR"
+          test "$CODE" -ne 0
+          echo "$ERR" | grep -q "InvalidEnterpriseExtensionException"
+
+  vscode-extension:
+    name: VS Code Extension & JSON Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Syntax check extension.js
+        run: node --check editors/vscode/extension.js
+      - name: Validate VS Code JSON manifests & zero-dependency policy
+        run: |
+          node -e '
+            const fs = require("fs");
+            for (const f of [
+              "editors/vscode/package.json",
+              "editors/vscode/language-configuration.json",
+              "editors/vscode/syntaxes/rebecca.tmLanguage.json",
+            ]) {
+              JSON.parse(fs.readFileSync(f, "utf8"));
+            }
+            const pkg = JSON.parse(fs.readFileSync("editors/vscode/package.json", "utf8"));
+            if (pkg.dependencies && Object.keys(pkg.dependencies).length > 0) {
+              console.error("VS Code extension must remain zero-dependency.");
+              process.exit(1);
+            }
+            if (!pkg.contributes.languages[0].extensions.includes(".rebecca")) {
+              console.error("VS Code extension must register .rebecca.");
+              process.exit(1);
+            }
+          '

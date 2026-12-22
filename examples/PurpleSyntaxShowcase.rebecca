@@ -1,0 +1,9 @@
+// Deliberately broken Rebecca file.
+// Open in VS Code with `rebecca-lsp` to see 7 regal shades of purple and ZERO red squiggles!
+#pragma once
+
+@ % ? ~ ^ ` \
+package lonely;
+public class Broken {
+    x = 42
+}

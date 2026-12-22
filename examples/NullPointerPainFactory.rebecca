@@ -1,0 +1,15 @@
+#ifndef NULL_POINTER_PAIN_FACTORY_REB_H
+#define NULL_POINTER_PAIN_FACTORY_REB_H
+
+package com.rebecca.enterprise.segfault;
+
+public static final class NullPointerPainFactory extends AbstractSingletonBean {
+    public static void main() throws EverythingException {
+        IO_PrintLineEx("About to dereference a null pointer...");
+        $ptr = null;
+        $crash = *$ptr;
+        IO_PrintLineEx($crash);
+    }
+}
+
+#endif

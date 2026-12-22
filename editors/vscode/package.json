@@ -1,0 +1,83 @@
+{
+  "name": "rebecca-lang",
+  "displayName": "Rebecca Language Support (Hostile Edition)",
+  "description": "Red squiggles on valid syntax, 7 regal shades of purple on syntax errors, and maximum enterprise suffering for .rebecca files.",
+  "version": "0.1.0",
+  "publisher": "rebecca-lang",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:rebecca"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "rebecca",
+        "aliases": ["Rebecca", "rebecca"],
+        "extensions": [".rebecca"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "rebecca",
+        "scopeName": "source.rebecca",
+        "path": "./syntaxes/rebecca.tmLanguage.json"
+      }
+    ],
+    "semanticTokenTypes": [
+      { "id": "purpleError0", "description": "Rebecca invalid syntax shade 0 (Royal Amethyst)" },
+      { "id": "purpleError1", "description": "Rebecca invalid syntax shade 1 (Deep Violet)" },
+      { "id": "purpleError2", "description": "Rebecca invalid syntax shade 2 (Regal Plum)" },
+      { "id": "purpleError3", "description": "Rebecca invalid syntax shade 3 (Soft Lavender)" },
+      { "id": "purpleError4", "description": "Rebecca invalid syntax shade 4 (Imperial Aubergine)" },
+      { "id": "purpleError5", "description": "Rebecca invalid syntax shade 5 (Orchid Mist)" },
+      { "id": "purpleError6", "description": "Rebecca invalid syntax shade 6 (Midnight Grape)" }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "rebecca",
+        "scopes": {
+          "purpleError0": ["invalid.rebecca.purple0"],
+          "purpleError1": ["invalid.rebecca.purple1"],
+          "purpleError2": ["invalid.rebecca.purple2"],
+          "purpleError3": ["invalid.rebecca.purple3"],
+          "purpleError4": ["invalid.rebecca.purple4"],
+          "purpleError5": ["invalid.rebecca.purple5"],
+          "purpleError6": ["invalid.rebecca.purple6"]
+        }
+      }
+    ],
+    "configuration": {
+      "title": "Rebecca",
+      "properties": {
+        "rebecca.lspPath": {
+          "type": "string",
+          "default": "rebecca-lsp",
+          "description": "Path to the rebecca-lsp binary."
+        }
+      }
+    },
+    "configurationDefaults": {
+      "editor.semanticHighlighting.enabled": true,
+      "editor.semanticTokenColorCustomizations": {
+        "enabled": true,
+        "rules": {
+          "purpleError0": { "foreground": "#9B59B6", "bold": true },
+          "purpleError1": { "foreground": "#8E44AD", "italic": true },
+          "purpleError2": { "foreground": "#6C3483", "bold": true },
+          "purpleError3": { "foreground": "#C39BD3" },
+          "purpleError4": { "foreground": "#5B2C6F", "bold": true },
+          "purpleError5": { "foreground": "#D2B4DE", "italic": true },
+          "purpleError6": { "foreground": "#A569BD", "bold": true }
+        }
+      }
+    }
+  }
+}

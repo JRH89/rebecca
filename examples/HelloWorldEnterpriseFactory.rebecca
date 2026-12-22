@@ -1,0 +1,43 @@
+#ifndef HELLO_WORLD_ENTERPRISE_FACTORY_REB_H
+#define HELLO_WORLD_ENTERPRISE_FACTORY_REB_H
+
+package com.rebecca.enterprise.impl;
+
+public static final class HelloWorldEnterpriseFactory extends AbstractSingletonBean {
+    public static void main() throws EverythingException {
+        $greeting = "Hello, " + "Rebecca!";
+        IO_PrintLineEx($greeting);
+
+        // JavaScript + PHP coercion classics
+        $wat1 = "5" + 1;
+        $wat2 = "5" - 1;
+        IO_PrintLineEx($wat1);
+        IO_PrintLineEx($wat2);
+        IO_PrintLineEx(typeof null);
+        IO_PrintLineEx("0" == false);
+
+        // 1-indexed strings (index 0 is undefined)
+        IO_PrintLineEx(str_char_at("Rebecca", 1));
+        IO_PrintLineEx(str_char_at("Rebecca", 0));
+
+        // TypeScript `as any` silently poisons into undefined
+        $safe_value = 99 as any;
+        IO_PrintLineEx($safe_value);
+
+        // Manual heap allocation + dereference + free
+        $ptr = alloc("Enterprise Heap Payload");
+        IO_PrintLineEx(*$ptr);
+        free($ptr);
+
+        // Ruby-style `unless ... do ... end` nested inside Java braces
+        $i = 0;
+        while ($i < 2) do
+            unless ($i == 1) do
+                IO_PrintLineEx("Loop iteration zero!");
+            end
+            $i = $i + 1;
+        end
+    }
+}
+
+#endif

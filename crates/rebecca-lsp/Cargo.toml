@@ -1,0 +1,14 @@
+[package]
+name = "rebecca-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hostile Language Server Protocol (LSP) implementation for Rebecca"
+
+[[bin]]
+name = "rebecca-lsp"
+path = "src/main.rs"
+
+[dependencies]
+rebecca-core = { path = "../rebecca-core" }

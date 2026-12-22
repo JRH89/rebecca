@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use super::ast::Block;
 use super::crypto::{constant_time_eq, hex, sha256, token, verify_password};
 use super::db::{row_get, Data, Db};
-use super::interp::{Interp, Response, RuntimeError, WebCtx};
+use super::interp::{Interp, Response, RuntimeError, UploadedFile, WebCtx};
 use super::parser::{parse, Diagnostic};
 use super::ui::{document, escape, Node, Shell};
 use super::value::Value;
@@ -66,6 +66,94 @@ pub fn parse_pairs(s: &str) -> Vec<(String, String)> {
             (url_decode(k), url_decode(v))
         })
         .collect()
+}
+
+/// Parse a `multipart/form-data` request body into text fields and uploaded files.
+pub fn parse_multipart(
+    content_type: &str,
+    body: &[u8],
+) -> (Vec<(String, String)>, Vec<UploadedFile>) {
+    let mut fields = Vec::new();
+    let mut files = Vec::new();
+    let boundary = content_type.split(';').find_map(|part| {
+        let p = part.trim();
+        p.strip_prefix("boundary=")
+            .map(|b| b.trim_matches('"').to_string())
+    });
+    let Some(boundary) = boundary else {
+        return (fields, files);
+    };
+    let delim = format!("--{boundary}").into_bytes();
+    let mut pos = 0;
+    while let Some(idx) = find_subslice(&body[pos..], &delim) {
+        pos += idx + delim.len();
+        if body[pos..].starts_with(b"--") {
+            break;
+        }
+        if body[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if body[pos..].starts_with(b"\n") {
+            pos += 1;
+        }
+        let next = find_subslice(&body[pos..], &delim).unwrap_or(body.len() - pos);
+        let mut part = &body[pos..pos + next];
+        if part.ends_with(b"\r\n") {
+            part = &part[..part.len() - 2];
+        } else if part.ends_with(b"\n") {
+            part = &part[..part.len() - 1];
+        }
+        let (head_bytes, payload) = if let Some(h) = find_subslice(part, b"\r\n\r\n") {
+            (&part[..h], &part[h + 4..])
+        } else if let Some(h) = find_subslice(part, b"\n\n") {
+            (&part[..h], &part[h + 2..])
+        } else {
+            continue;
+        };
+        let head = String::from_utf8_lossy(head_bytes);
+        let mut field_name = None;
+        let mut filename = None;
+        let mut part_ct = "application/octet-stream".to_string();
+        for line in head.lines() {
+            let lower = line.to_ascii_lowercase();
+            if lower.starts_with("content-disposition:") {
+                for seg in line.split(';') {
+                    let s = seg.trim();
+                    if let Some(v) = s.strip_prefix("name=") {
+                        field_name = Some(v.trim_matches('"').to_string());
+                    } else if let Some(v) = s.strip_prefix("filename=") {
+                        filename = Some(v.trim_matches('"').to_string());
+                    }
+                }
+            } else if lower.starts_with("content-type:") {
+                if let Some((_, v)) = line.split_once(':') {
+                    part_ct = v.trim().to_string();
+                }
+            }
+        }
+        let Some(name) = field_name else {
+            continue;
+        };
+        if let Some(fname) = filename {
+            if !fname.is_empty() {
+                files.push(UploadedFile {
+                    field: name,
+                    filename: fname,
+                    content_type: part_ct,
+                    data: payload.to_vec(),
+                });
+            }
+        } else {
+            fields.push((name, String::from_utf8_lossy(payload).into_owned()));
+        }
+    }
+    (fields, files)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 /// A loaded app: every `.rebecca` file, parsed.
@@ -510,12 +598,38 @@ impl App {
     }
 
     fn dispatch(&self, req: &Request, tok: &str, session: &Session) -> HttpResponse {
-        let form = if req.method == "POST" {
-            parse_pairs(&String::from_utf8_lossy(&req.body))
+        let ct = req
+            .header("content-type")
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_json = ct.contains("application/json");
+        let is_multipart = ct.contains("multipart/form-data");
+        let is_mutation = matches!(req.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
+
+        let (form, files) = if is_mutation && is_multipart {
+            parse_multipart(req.header("content-type").unwrap_or(""), &req.body)
+        } else if is_mutation && is_json {
+            let pairs = super::value::from_json(&String::from_utf8_lossy(&req.body))
+                .and_then(|v| match v {
+                    Value::Record(r) => Some(
+                        r.borrow()
+                            .fields
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.display()))
+                            .collect(),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            (pairs, vec![])
+        } else if is_mutation {
+            (parse_pairs(&String::from_utf8_lossy(&req.body)), vec![])
         } else {
-            vec![]
+            (vec![], vec![])
         };
-        if req.method == "POST" {
+
+        // Enforce CSRF on browser form mutations (JSON API calls use Content-Type: application/json)
+        if is_mutation && !is_json {
             let sent = form
                 .iter()
                 .find(|(k, _)| k == "_csrf")
@@ -532,7 +646,7 @@ impl App {
             }
         }
         let mut log = Vec::new();
-        let result = self.run(req, form, tok, session, &mut log);
+        let result = self.run(req, form, files, tok, session, &mut log);
         if !log.is_empty() {
             eprint!("{}", String::from_utf8_lossy(&log));
         }
@@ -577,11 +691,12 @@ impl App {
         &self,
         req: &Request,
         form: Vec<(String, String)>,
+        files: Vec<UploadedFile>,
         tok: &str,
         session: &Session,
         log: &mut Vec<u8>,
     ) -> Result<HttpResponse, (RuntimeError, Arc<Vec<Source>>)> {
-        let (mut it, files) = match self.interp(log) {
+        let (mut it, files_src) = match self.interp(log) {
             Ok(x) => x,
             Err(e) => return Err((e, self.files())),
         };
@@ -590,14 +705,28 @@ impl App {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             sessions.get_mut(tok).and_then(|s| s.flash.take())
         };
+        // Support Rails-style `_method` hidden field on POST forms (`put`, `patch`, `delete`)
+        let method = if req.method == "HEAD" {
+            "get".to_string()
+        } else if req.method == "POST" {
+            form.iter()
+                .find(|(k, _)| k == "_method")
+                .map(|(_, v)| v.to_ascii_lowercase())
+                .filter(|m| matches!(m.as_str(), "put" | "patch" | "delete"))
+                .unwrap_or_else(|| "post".to_string())
+        } else {
+            req.method.to_lowercase()
+        };
         let mut params = req.query.clone();
         params.extend(form.iter().filter(|(k, _)| !k.starts_with('_')).cloned());
         it.web = Some(WebCtx {
-            method: req.method.clone(),
+            method: method.to_uppercase(),
             path: req.path.clone(),
             params,
             form,
             query: req.query.clone(),
+            files,
+            upload_dir: Some(self.dir.join("public").join("uploads")),
             user,
             csrf: session.csrf.clone(),
             flash_in,
@@ -607,11 +736,6 @@ impl App {
             login: None,
         });
 
-        let method = if req.method == "HEAD" {
-            "get".to_string()
-        } else {
-            req.method.to_lowercase()
-        };
         let mut found = None;
         let mut path_matched = false;
         for (i, r) in it.routes.iter().enumerate() {
@@ -628,12 +752,12 @@ impl App {
                 let def = it.routes[i].def.clone();
                 let file = it.routes[i].file.clone();
                 it.run_route(&def, file, &p)
-                    .map_err(|e| (e, files.clone()))?;
+                    .map_err(|e| (e, files_src.clone()))?;
             }
             None if it.config.auth
                 && matches!(req.path.as_str(), "/signup" | "/login" | "/logout") =>
             {
-                auth_page(&mut it, &method).map_err(|e| (e, files.clone()))?
+                auth_page(&mut it, &method).map_err(|e| (e, files_src.clone()))?
             }
             None if path_matched => {
                 it.web.as_mut().unwrap().status = 405;
@@ -1396,6 +1520,121 @@ get "/boom" { $x = 1 / 0 }
         assert_eq!(match_path("/posts/:id", "/posts/"), None);
         assert_eq!(match_path("/", "/"), Some(vec![]));
         assert_eq!(url_decode("a%20b+c%2"), "a b c%2");
+    }
+
+    #[test]
+    fn method_override_pagination_search_and_uploads() {
+        let src = r#"#define CHILL
+model Item {
+  title: text required
+  score: number
+}
+get "/" {
+  $p = Item.paginate(num($query.page) or 1, 2)
+  page("Items") {
+    for $it in $p.items { text($it.title) }
+    pagination($p, "/")
+    form("/items/1", "delete") { submit("Delete") }
+    form("/upload", "multipart") {
+      field("photo", "Photo", "file")
+      submit("Send")
+    }
+  }
+}
+get "/search" {
+  json(Item.search("title", $query.q))
+}
+get "/sorted" {
+  json(Item.order_by("score", "desc"))
+}
+post "/api/items" {
+  $it = Item.create($form)
+  json($it)
+}
+delete "/items/:id" {
+  Item.delete($id)
+  json({ deleted: $id })
+}
+post "/upload" {
+  $url = save_upload($files.photo)
+  json({ url: $url, size: $files.photo.size })
+}
+"#;
+        let (app, dir) = app(src);
+        let mut a = Browser {
+            app: &app,
+            cookie: None,
+        };
+
+        // 1. JSON API creation
+        for (title, score) in [("Alpha", 10), ("Beta", 30), ("Gamma", 20)] {
+            let body = format!("{{\"title\":\"{title}\",\"score\":{score}}}");
+            let r = app.handle(&Request {
+                method: "POST".into(),
+                path: "/api/items".into(),
+                query: vec![],
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: body.into_bytes(),
+            });
+            assert_eq!(r.status, 200);
+        }
+
+        // 2. Pagination & form rendering
+        let r = a.req("GET", "/?page=1", "");
+        let html = String::from_utf8(r.body.clone()).unwrap();
+        assert!(html.contains("Page 1 of 2"), "{html}");
+        assert!(html.contains("/?page=2"), "{html}");
+        assert!(html.contains("name=\"_method\" value=\"delete\""), "{html}");
+        assert!(html.contains("enctype=\"multipart/form-data\""), "{html}");
+        let csrf = a.csrf("/");
+
+        // 3. Search & order_by
+        let sr = String::from_utf8(a.req("GET", "/search?q=bet", "").body).unwrap();
+        assert!(sr.contains("Beta") && !sr.contains("Alpha"), "{sr}");
+        let ord = String::from_utf8(a.req("GET", "/sorted", "").body).unwrap();
+        let b_pos = ord.find("Beta").unwrap();
+        let g_pos = ord.find("Gamma").unwrap();
+        let a_pos = ord.find("Alpha").unwrap();
+        assert!(b_pos < g_pos && g_pos < a_pos, "{ord}");
+
+        // 4. _method=delete override via POST form
+        let del = a.req("POST", "/items/1", &format!("_csrf={csrf}&_method=delete"));
+        assert_eq!(del.status, 200);
+        let del_body = String::from_utf8(del.body).unwrap();
+        assert!(del_body.contains("\"deleted\":\"1\""), "{del_body}");
+
+        // 5. Multipart file upload + save_upload
+        let boundary = "----RebeccaTestBoundary";
+        let multipart = format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"_csrf\"\r\n\r\n\
+             {csrf}\r\n\
+             --{boundary}\r\n\
+             Content-Disposition: form-data; name=\"photo\"; filename=\"../hello.txt\"\r\n\
+             Content-Type: text/plain\r\n\r\n\
+             hello upload\r\n\
+             --{boundary}--\r\n"
+        );
+        let mut headers = vec![(
+            "content-type".into(),
+            format!("multipart/form-data; boundary={boundary}"),
+        )];
+        if let Some(c) = &a.cookie {
+            headers.push(("cookie".into(), format!("rb_session={c}")));
+        }
+        let up = app.handle(&Request {
+            method: "POST".into(),
+            path: "/upload".into(),
+            query: vec![],
+            headers,
+            body: multipart.into_bytes(),
+        });
+        assert_eq!(up.status, 200);
+        let up_body = String::from_utf8(up.body).unwrap();
+        assert!(up_body.contains("/public/uploads/"), "{up_body}");
+        assert!(up_body.contains("\"size\":12"), "{up_body}");
+
+        std::fs::remove_dir_all(dir).ok();
     }
 }
 

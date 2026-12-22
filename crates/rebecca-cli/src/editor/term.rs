@@ -1,4 +1,4 @@
-//! Raw terminal mode and key decoding, using `stty` and ANSI escapes (no dependencies).
+//! Raw terminal mode, SGR mouse tracking, and key decoding using `stty` and ANSI escapes (zero deps).
 
 use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
@@ -25,7 +25,8 @@ impl RawMode {
         // min 0 time 1: reads return after 100ms with nothing, so the editor can poll for output.
         stty(&["raw", "-echo", "-icanon", "min", "0", "time", "1"])?;
         let mut out = io::stdout();
-        let _ = out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[H\x1b[2J");
+        // Enter alternate screen, hide cursor, enable SGR 1006 mouse tracking
+        let _ = out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[H\x1b[2J");
         let _ = out.flush();
         Some(RawMode { saved })
     }
@@ -34,7 +35,8 @@ impl RawMode {
 impl Drop for RawMode {
     fn drop(&mut self) {
         let mut out = io::stdout();
-        let _ = out.write_all(b"\x1b[0m\x1b[2J\x1b[H\x1b[?25h\x1b[?1049l\x1b[0 q");
+        let _ = out
+            .write_all(b"\x1b[?1006l\x1b[?1000l\x1b[0m\x1b[2J\x1b[H\x1b[?25h\x1b[?1049l\x1b[0 q");
         let _ = out.flush();
         let _ = stty(&[&self.saved]);
     }
@@ -46,8 +48,24 @@ pub fn size() -> (usize, usize) {
             let mut it = s.split_whitespace().filter_map(|n| n.parse().ok());
             Some((it.next()?, it.next()?))
         })
-        .map(|(rows, cols): (usize, usize)| (rows.max(5), cols.max(20)))
+        .map(|(rows, cols): (usize, usize)| (rows.max(8), cols.max(24)))
         .unwrap_or((24, 80))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseKind {
+    LeftDown,
+    ScrollUp,
+    ScrollDown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseEvent {
+    pub kind: MouseKind,
+    /// 1-based terminal column
+    pub col: usize,
+    /// 1-based terminal row
+    pub row: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +87,7 @@ pub enum Key {
     PageUp,
     PageDown,
     F(u8),
+    Mouse(MouseEvent),
 }
 
 pub struct Input {
@@ -150,6 +169,13 @@ impl Input {
             (Some(b'['), Some(end)) => {
                 let body: Vec<u8> = self.pending[2..end].to_vec();
                 self.pending.drain(..end);
+                // SGR mouse: ESC [ < btn ; col ; row M/m
+                if body.first() == Some(&b'<') {
+                    if let Some(ev) = parse_sgr_mouse(&body[1..]) {
+                        return Key::Mouse(ev);
+                    }
+                    return Key::Esc;
+                }
                 match body.as_slice() {
                     b"A" => Key::Up,
                     b"B" => Key::Down,
@@ -161,6 +187,10 @@ impl Input {
                     b"5~" => Key::PageUp,
                     b"6~" => Key::PageDown,
                     b"Z" => Key::BackTab,
+                    b"11~" => Key::F(1),
+                    b"12~" => Key::F(2),
+                    b"13~" => Key::F(3),
+                    b"14~" => Key::F(4),
                     b"15~" => Key::F(5),
                     _ => Key::Esc,
                 }
@@ -170,6 +200,9 @@ impl Input {
                     b'H' => Key::Home,
                     b'F' => Key::End,
                     b'P' => Key::F(1),
+                    b'Q' => Key::F(2),
+                    b'R' => Key::F(3),
+                    b'S' => Key::F(4),
                     _ => Key::Esc,
                 };
                 self.pending.drain(..3);
@@ -183,4 +216,24 @@ impl Input {
         };
         key
     }
+}
+
+fn parse_sgr_mouse(body: &[u8]) -> Option<MouseEvent> {
+    let final_ch = *body.last()?;
+    if final_ch != b'M' {
+        // Ignore mouse release ('m')
+        return None;
+    }
+    let s = std::str::from_utf8(&body[..body.len() - 1]).ok()?;
+    let mut parts = s.split(';');
+    let btn: u32 = parts.next()?.parse().ok()?;
+    let col: usize = parts.next()?.parse().ok()?;
+    let row: usize = parts.next()?.parse().ok()?;
+    let kind = match btn {
+        0 => MouseKind::LeftDown,
+        64 => MouseKind::ScrollUp,
+        65 => MouseKind::ScrollDown,
+        _ => return None,
+    };
+    Some(MouseEvent { kind, col, row })
 }

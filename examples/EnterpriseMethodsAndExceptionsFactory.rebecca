@@ -1,0 +1,42 @@
+#ifndef ENTERPRISE_METHODS_AND_EXCEPTIONS_FACTORY_REB_H
+#define ENTERPRISE_METHODS_AND_EXCEPTIONS_FACTORY_REB_H
+
+package com.rebecca.enterprise.advanced;
+
+public static final class EnterpriseMethodsAndExceptionsFactory extends AbstractSingletonBean {
+    public static final function computeFactorial($n) throws EverythingException {
+        unless ($n > 1) do
+            return 1;
+        end
+        return $n * EnterpriseMethodsAndExceptionsFactory::computeFactorial($n - 1);
+    }
+
+    public static void main() throws EverythingException {
+        IO_PrintLineEx("5! = " + EnterpriseMethodsAndExceptionsFactory::computeFactorial(5));
+
+        // 0-indexed arrays alongside 1-indexed strings
+        $items = ["alpha", "beta", "gamma"];
+        $items[1] = "BETA";
+        IO_PrintLineEx("items[1] = " + $items[1]);
+        IO_PrintLineEx("arrayLength($items) = " + arrayLength($items));
+        IO_PrintLineEx("arrayLength(string) = " + arrayLength("Rebecca"));
+
+        // PHP-style arrow objects + JSON factory
+        $bean = Object_New();
+        $bean->name = "Rebecca";
+        $bean->painLevel = 9001;
+        IO_PrintLineEx(JSON_StringifyFactory($bean));
+
+        // Java/JS try-catch-finally catching a real NullPointerSegfaultException
+        try {
+            $ptr = null;
+            IO_PrintLineEx(*$ptr);
+        } catch ($err) {
+            IO_PrintLineEx("Recovered from crash: " + $err);
+        } finally {
+            IO_PrintLineEx("Enterprise cleanup complete.");
+        }
+    }
+}
+
+#endif

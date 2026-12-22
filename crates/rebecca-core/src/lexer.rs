@@ -7,6 +7,7 @@ pub enum TokenKind {
     HashDefine,
     HashEndif,
     HashPragma,
+    HashInclude,
 
     // Keywords
     Package,
@@ -18,6 +19,12 @@ pub enum TokenKind {
     Void,
     Main,
     Throws,
+    Function,
+    Return,
+    Try,
+    Catch,
+    Finally,
+    Throw,
     Unless,
     While,
     Do,
@@ -47,6 +54,10 @@ pub enum TokenKind {
     BangEq,
     LtEq,
     GtEq,
+    AndAnd,
+    OrOr,
+    ColonColon, // T_PAAMAYIM_NEKUDOTAYIM
+    Arrow,      // PHP ->
     Lt,
     Gt,
     Eq,
@@ -54,11 +65,14 @@ pub enum TokenKind {
     Minus,
     Star,
     Slash,
+    Percent,
     Bang,
     LParen,
     RParen,
     LBrace,
     RBrace,
+    LBracket,
+    RBracket,
     Comma,
     Dot,
     Semicolon,
@@ -149,7 +163,7 @@ pub fn lex(source: &str) -> LexResult {
             continue;
         }
 
-        // Preprocessor directives (#ifndef, #define, #endif, #pragma)
+        // Preprocessor directives (#ifndef, #define, #endif, #pragma, #include)
         if b == b'#' {
             let start = i;
             let start_col = col;
@@ -174,6 +188,11 @@ pub fn lex(source: &str) -> LexResult {
                 }),
                 "#endif" => tokens.push(Token {
                     kind: TokenKind::HashEndif,
+                    lexeme: lexeme.to_string(),
+                    span,
+                }),
+                "#include" => tokens.push(Token {
+                    kind: TokenKind::HashInclude,
                     lexeme: lexeme.to_string(),
                     span,
                 }),
@@ -258,7 +277,6 @@ pub fn lex(source: &str) -> LexResult {
                     closed = true;
                     break;
                 }
-                // Handle UTF-8 char safely
                 let ch = source[i..].chars().next().unwrap();
                 let ch_len = ch.len_utf8();
                 value.push(ch);
@@ -338,6 +356,12 @@ pub fn lex(source: &str) -> LexResult {
                 "void" => TokenKind::Void,
                 "main" => TokenKind::Main,
                 "throws" => TokenKind::Throws,
+                "function" => TokenKind::Function,
+                "return" => TokenKind::Return,
+                "try" => TokenKind::Try,
+                "catch" => TokenKind::Catch,
+                "finally" => TokenKind::Finally,
+                "throw" => TokenKind::Throw,
                 "unless" => TokenKind::Unless,
                 "while" => TokenKind::While,
                 "do" => TokenKind::Do,
@@ -365,64 +389,40 @@ pub fn lex(source: &str) -> LexResult {
 
         // Multi-char operators
         let start_col = col;
-        if source[i..].starts_with("===") {
+        let rest = &source[i..];
+        let multi: Option<(&str, TokenKind)> = if rest.starts_with("===") {
+            Some(("===", TokenKind::EqEqEq))
+        } else if rest.starts_with("!==") {
+            Some(("!==", TokenKind::BangEqEq))
+        } else if rest.starts_with("==") {
+            Some(("==", TokenKind::EqEq))
+        } else if rest.starts_with("!=") {
+            Some(("!=", TokenKind::BangEq))
+        } else if rest.starts_with("<=") {
+            Some(("<=", TokenKind::LtEq))
+        } else if rest.starts_with(">=") {
+            Some((">=", TokenKind::GtEq))
+        } else if rest.starts_with("&&") {
+            Some(("&&", TokenKind::AndAnd))
+        } else if rest.starts_with("||") {
+            Some(("||", TokenKind::OrOr))
+        } else if rest.starts_with("::") {
+            Some(("::", TokenKind::ColonColon))
+        } else if rest.starts_with("->") {
+            Some(("->", TokenKind::Arrow))
+        } else {
+            None
+        };
+
+        if let Some((lexeme, kind)) = multi {
+            let len = lexeme.len();
             tokens.push(Token {
-                kind: TokenKind::EqEqEq,
-                lexeme: "===".to_string(),
-                span: Span::new(line, start_col, 3),
+                kind,
+                lexeme: lexeme.to_string(),
+                span: Span::new(line, start_col, len as u32),
             });
-            i += 3;
-            col += 3;
-            continue;
-        }
-        if source[i..].starts_with("!==") {
-            tokens.push(Token {
-                kind: TokenKind::BangEqEq,
-                lexeme: "!==".to_string(),
-                span: Span::new(line, start_col, 3),
-            });
-            i += 3;
-            col += 3;
-            continue;
-        }
-        if source[i..].starts_with("==") {
-            tokens.push(Token {
-                kind: TokenKind::EqEq,
-                lexeme: "==".to_string(),
-                span: Span::new(line, start_col, 2),
-            });
-            i += 2;
-            col += 2;
-            continue;
-        }
-        if source[i..].starts_with("!=") {
-            tokens.push(Token {
-                kind: TokenKind::BangEq,
-                lexeme: "!=".to_string(),
-                span: Span::new(line, start_col, 2),
-            });
-            i += 2;
-            col += 2;
-            continue;
-        }
-        if source[i..].starts_with("<=") {
-            tokens.push(Token {
-                kind: TokenKind::LtEq,
-                lexeme: "<=".to_string(),
-                span: Span::new(line, start_col, 2),
-            });
-            i += 2;
-            col += 2;
-            continue;
-        }
-        if source[i..].starts_with(">=") {
-            tokens.push(Token {
-                kind: TokenKind::GtEq,
-                lexeme: ">=".to_string(),
-                span: Span::new(line, start_col, 2),
-            });
-            i += 2;
-            col += 2;
+            i += len;
+            col += len as u32;
             continue;
         }
 
@@ -435,11 +435,14 @@ pub fn lex(source: &str) -> LexResult {
             b'-' => Some(TokenKind::Minus),
             b'*' => Some(TokenKind::Star),
             b'/' => Some(TokenKind::Slash),
+            b'%' => Some(TokenKind::Percent),
             b'!' => Some(TokenKind::Bang),
             b'(' => Some(TokenKind::LParen),
             b')' => Some(TokenKind::RParen),
             b'{' => Some(TokenKind::LBrace),
             b'}' => Some(TokenKind::RBrace),
+            b'[' => Some(TokenKind::LBracket),
+            b']' => Some(TokenKind::RBracket),
             b',' => Some(TokenKind::Comma),
             b'.' => Some(TokenKind::Dot),
             b';' => Some(TokenKind::Semicolon),

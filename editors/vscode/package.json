@@ -2,7 +2,7 @@
   "name": "rebecca-lang",
   "displayName": "Rebecca Language Support (Hostile Edition)",
   "description": "Red squiggles on valid syntax, 7 regal shades of purple on syntax errors, and maximum enterprise suffering for .rebecca files.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "rebecca-lang",
   "license": "MIT",
   "engines": {

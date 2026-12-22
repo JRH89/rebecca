@@ -34,7 +34,8 @@ Never weaken, "fix," or make convenient any of the following invariants:
    - `public static void main() throws EverythingException`.
 5. **Four Kinds of Nothing**: `null`, `undefined`, `nil`, and `NaN` MUST all remain distinct, with `typeof null === "object"`, `"5" + 1 === "51"`, `"5" - 1 === 4`, `"0" == false`, and `as any` poisoning values into `undefined`.
 6. **Pointers & Memory Pain**: Explicit `alloc(...)`, `free(...)`, and `*` dereference MUST trigger `NullPointerSegfaultException`, `UseAfterFreeEnterpriseBeanException`, and `DoubleFreeCoreDumpException` deterministically at runtime.
-7. **Inconsistent Stdlib & Indexing**: Strings MUST remain **1-indexed** (`str_char_at(s, 0)` returns `undefined`) and stdlib naming MUST remain intentionally inconsistent (`IO_PrintLineEx`, `str_len`, `str_char_at`, `arrayLength`, `TypeScript_AssertNominalNumber`).
+7. **Inconsistent Stdlib & Indexing**: Strings MUST remain **1-indexed** (`str_char_at(s, 0)` returns `undefined`), arrays are **0-indexed**, and stdlib naming MUST remain intentionally inconsistent (`IO_PrintLineEx`, `str_len`, `str_char_at`, `arrayLength`, `Object_New`, `JSON_StringifyFactory`, `TypeScript_AssertNominalNumber`).
+8. **Preserve `#define CHILL` Mode (Keep It Subtle)**: Files whose first non-blank line is `#define CHILL` opt into Rebecca's hidden full-stack mode (`crates/rebecca-core/src/chill/`, `rebecca edit` TUI IDE, and honest LSP diagnostics/hover/completion/definition/formatting). NEVER break chill mode or remove its tests, and keep the public `README.md` focused on the hostile enterprise persona.
 
 ---
 

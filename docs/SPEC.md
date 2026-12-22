@@ -1,4 +1,4 @@
-# Rebecca Language Specification (v0.1.0)
+# Rebecca Language Specification (v0.2.0)
 
 This document is the canonical specification for **Rebecca** (`.rebecca` files).
 
@@ -13,14 +13,16 @@ Every valid `.rebecca` file MUST use the `.rebecca` file extension and include a
    - Immediately followed by `#define <GUARD_NAME>` with the **exact same** `<GUARD_NAME>`
    - The file MUST end with `#endif`
    - Using `#pragma once` is a hard compile error (`REB-C001: #pragma once is too convenient. Use #ifndef/#define/#endif like it is 1989.`).
+   - Optional `#include "other.rebecca"` directives may follow `#define <GUARD_NAME>` and honor `#ifndef` header guards so duplicate includes are skipped.
 2. **Java-Style Package Declaration**:
    - `package <ident>.<ident>...;` (must contain at least two dot-separated segments and end with `;`).
 3. **Enterprise Class Wrapper**:
    - `public static final class <ClassName> extends AbstractSingletonBean { ... }`
    - When compiling from a file path, `<ClassName>` MUST match the file stem (e.g., `HelloWorldEnterpriseFactory.rebecca` requires `class HelloWorldEnterpriseFactory`).
-4. **Main Entry Point**:
+4. **Main Entry Point & Static Methods**:
    - `public static void main() throws EverythingException { ... }`
    - Omitting `throws EverythingException` is a compile error.
+   - Additional class-level functions MUST use `public static final function <name>($a, $b) throws EverythingException { ... return <expr>; }` and may be invoked via PHP/C++ `ClassName::method(...)` (`T_PAAMAYIM_NEKUDOTAYIM`) or `method(...)`.
 
 > **Reserved:** a file whose first non-blank line is exactly `#define CHILL` is not subject to this section, or to sections 2 through 8. Its rules are documented elsewhere, for those who go looking (`rebecca chill`).
 
@@ -55,6 +57,8 @@ Rebecca features **four distinct representations of nothing**:
 - `Number(f64)` (all numbers are IEEE 754 floats, so `0.1 + 0.2` is `0.30000000000000004`)
 - `String(String)` (**1-indexed** via `str_char_at($s, 1)`)
 - `Bool(bool)` (`true`, `false`)
+- `Array(Vec<Value>)` (**0-indexed** via `$arr[0]`; `typeof [] === "object"`; empty arrays are falsy like PHP)
+- `Object(BTreeMap<String, Value>)` (created with `Object_New()`, properties accessed via PHP arrow `$obj->prop`)
 - `Pointer(Option<usize>)` (heap address or `null` pointer)
 - `Null`, `Undefined`, `Nil`
 
@@ -89,6 +93,8 @@ Rebecca features **four distinct representations of nothing**:
 
 - `unless (<cond>) do <stmts> end` — executes `<stmts>` when `<cond>` is falsy. (There is intentionally no `if`; use `unless (!(<cond>)) do ... end`.)
 - `while (<cond>) do <stmts> end` — standard loop, with a safety cap of 100,000 iterations to prevent infinite hangs in tests.
+- `try { ... } catch ($err) { ... } finally { ... }` — catches both explicit `throw <expr>;` statements and runtime crashes such as `NullPointerSegfaultException`.
+- Logical `&&` and `||` short-circuit and return the winning operand value (JavaScript-style); `%` performs modulo.
 
 ---
 
@@ -99,7 +105,10 @@ Standard library functions deliberately mix `snake_case`, `camelCase`, `PascalCa
 - `IO_PrintLineEx(value)` — prints a line to stdout.
 - `str_len(s)` — returns length of string `s`.
 - `str_char_at(s, index)` — **1-indexed** character lookup (`index = 1` is the first character; `0` returns `undefined`).
-- `arrayLength(s)` — alias that actually returns `NaN` on strings with a passive-aggressive warning.
+- `arrayLength(x)` — returns real length on arrays, still returns `NaN` on strings.
+- `array_push(arr, val)` — returns a new array with `val` appended.
+- `Object_New()` — creates an empty enterprise object accessed via `$obj->field`.
+- `JSON_StringifyFactory(val)` — serializes any value to a JSON string.
 - `TypeScript_AssertNominalNumber(x)` — fails at runtime with a 15-line nested generic error claiming `Type 'EnterpriseNumber' is not assignable to type 'EnterpriseNumber'` whenever `x` is not a number (or even when it is `NaN`).
 
 ---
@@ -145,3 +154,5 @@ When the lexer or parser encounters invalid syntax, `rebecca-lsp`:
 | `purpleError6` | Midnight Grape | `#A569BD` |
 
 Each syntax error cycles deterministically through these 7 purple token types so broken files bloom into a majestic purple gradient while valid code bleeds red.
+
+`rebecca-lsp` also provides `textDocument/hover`, `textDocument/completion`, `textDocument/definition`, and `textDocument/formatting` for both enterprise and `#define CHILL` files.

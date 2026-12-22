@@ -9,7 +9,7 @@ pub mod span;
 pub use hostile::{
     analyze_for_editor, EditorAnalysis, HostileDiagnostic, PurpleToken, PURPLE_ERROR_TOKEN_TYPES,
 };
-pub use parser::{parse, ParseError, ParseOutcome};
+pub use parser::{parse, parse_with_includes, ParseError, ParseOutcome};
 pub use runtime::{evaluate, RuntimeError, Value};
 pub use span::Span;
 
@@ -109,6 +109,120 @@ public static final class Uaf extends AbstractSingletonBean {
     }
 
     #[test]
+    fn static_methods_arrays_objects_and_try_catch_work() {
+        let src = r#"
+#ifndef ENTERPRISE_FULL_H
+#define ENTERPRISE_FULL_H
+package com.rebecca.enterprise;
+public static final class EnterpriseFull extends AbstractSingletonBean {
+    public static final function factorial($n) throws EverythingException {
+        unless ($n > 1) do
+            return 1;
+        end
+        return $n * EnterpriseFull::factorial($n - 1);
+    }
+
+    public static void main() throws EverythingException {
+        IO_PrintLineEx(EnterpriseFull::factorial(5));
+
+        $arr = [10, 20, 30];
+        $arr[1] = 99;
+        IO_PrintLineEx($arr[0]);
+        IO_PrintLineEx($arr[1]);
+        IO_PrintLineEx(arrayLength($arr));
+        IO_PrintLineEx(arrayLength("not an array"));
+
+        $obj = Object_New();
+        $obj->lang = "Rebecca";
+        IO_PrintLineEx($obj->lang);
+        IO_PrintLineEx(JSON_StringifyFactory($obj));
+
+        try {
+            $p = null;
+            IO_PrintLineEx(*$p);
+        } catch ($err) {
+            IO_PrintLineEx("caught:" + ($err != null));
+        } finally {
+            IO_PrintLineEx("finally-ran");
+        }
+    }
+}
+#endif
+"#;
+        let parsed = parse(src);
+        assert!(
+            parsed.errors.is_empty(),
+            "unexpected errors: {:?}",
+            parsed.errors
+        );
+        let program = parsed.program.expect("should parse");
+        let mut out = Vec::new();
+        evaluate(&program, &mut out).expect("should evaluate");
+        let stdout = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "120",
+                "10",
+                "99",
+                "3",
+                "NaN",
+                "Rebecca",
+                "{\"lang\":\"Rebecca\"}",
+                "caught:true",
+                "finally-ran",
+            ]
+        );
+    }
+
+    #[test]
+    fn include_directive_respects_header_guards() {
+        let tmp = std::env::temp_dir().join("rebecca_include_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let helper = r#"
+#ifndef HELPER_H
+#define HELPER_H
+package com.rebecca.helper;
+public static final class Helper extends AbstractSingletonBean {
+    public static final function double($x) throws EverythingException {
+        return $x * 2;
+    }
+    public static void main() throws EverythingException {}
+}
+#endif
+"#;
+        std::fs::write(tmp.join("Helper.rebecca"), helper).unwrap();
+
+        let main_src = r#"
+#ifndef MAIN_H
+#define MAIN_H
+#include "Helper.rebecca"
+#include "Helper.rebecca"
+package com.rebecca.main;
+public static final class Main extends AbstractSingletonBean {
+    public static void main() throws EverythingException {
+        IO_PrintLineEx(Helper::double(21));
+    }
+}
+#endif
+"#;
+        let parsed = parse_with_includes(main_src, &tmp);
+        assert!(
+            parsed.errors.is_empty(),
+            "unexpected include errors: {:?}",
+            parsed.errors
+        );
+        let program = parsed.program.expect("should parse");
+        let mut out = Vec::new();
+        evaluate(&program, &mut out).expect("should run");
+        assert_eq!(String::from_utf8(out).unwrap().trim(), "42");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn pragma_once_is_rejected() {
         let src = "#pragma once\npackage com.rebecca.nope;";
         let parsed = parse(src);
@@ -141,7 +255,6 @@ public static final class Uaf extends AbstractSingletonBean {
             "expected at least 7 purple error tokens, got {}",
             analysis.purple_errors.len()
         );
-        // Verify we cycle through all 7 shades of purple
         let mut seen = [false; 7];
         for tok in &analysis.purple_errors {
             seen[tok.shade_index as usize] = true;

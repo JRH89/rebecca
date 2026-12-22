@@ -1,11 +1,13 @@
-//! `rebecca edit`: a small modal editor made for Rebecca.
+//! `rebecca edit`: a full modal TUI IDE made for Rebecca.
 //!
-//! Vim keys, Rebecca highlighting, Tab snippets, completion, live errors from the real parser,
-//! and `:run` to run a script or start the app with its output in a panel.
+//! Left file tree sidebar (`Ctrl-B`), multi-file buffer tabs (`gt`/`gT`), fuzzy file finder
+//! (`Ctrl-P`), switchable bottom IDE panel (Output / Problems / Routes / DB), mouse support,
+//! Vim keys, Rebecca highlighting, Tab snippets, completion, and live parser diagnostics.
 
 mod highlight;
 mod snippets;
 mod term;
+mod workspace;
 
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -16,7 +18,11 @@ use std::time::{Duration, Instant};
 use rebecca_core::chill::interp::{BUILTINS, UI_BUILTINS};
 use rebecca_core::chill::lexer::KEYWORDS;
 
-use term::Key;
+use term::{Key, MouseEvent, MouseKind};
+use workspace::{
+    same_path, scan_db_lines, scan_problems, scan_routes, BottomTab, FileTree, FuzzyFinder,
+    ProblemItem, RouteItem,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -26,6 +32,29 @@ enum Mode {
     VisualLine,
     Command,
     Search,
+    Fuzzy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Editor,
+    Tree,
+    Panel,
+}
+
+#[derive(Clone)]
+struct BufferState {
+    path: Option<PathBuf>,
+    lines: Vec<Vec<char>>,
+    dirty: bool,
+    cy: usize,
+    cx: usize,
+    want_x: usize,
+    top: usize,
+    left: usize,
+    undo: Vec<Snap>,
+    redo: Vec<Snap>,
+    diags: Vec<Diag>,
 }
 
 #[derive(Clone)]
@@ -82,6 +111,19 @@ struct Editor {
     cols: usize,
     quit: bool,
     insert_snapshot_taken: bool,
+    // Multi-file TUI IDE state
+    buffers: Vec<BufferState>,
+    active_buf: usize,
+    tree: FileTree,
+    show_tree: bool,
+    focus: Focus,
+    fuzzy: Option<FuzzyFinder>,
+    bottom_tab: BottomTab,
+    panel_selected: usize,
+    problems: Vec<ProblemItem>,
+    routes: Vec<RouteItem>,
+    db_lines: Vec<String>,
+    tab_hits: Vec<(usize, usize, usize)>, // (start_col, end_col, buf_idx)
 }
 
 const DOCS: &[(&str, &str)] = &[
@@ -187,9 +229,9 @@ fn paint_raw(s: &str) -> String {
 }
 
 impl Editor {
-    fn open(path: Option<PathBuf>) -> Editor {
-        let (lines, msg) = match &path {
-            Some(p) if p.exists() => match std::fs::read_to_string(p) {
+    fn read_lines(path: &Option<PathBuf>) -> (Vec<Vec<char>>, (String, Tone)) {
+        let (lines, msg) = match path {
+            Some(p) if p.exists() && p.is_file() => match std::fs::read_to_string(p) {
                 Ok(text) => {
                     let lines: Vec<Vec<char>> = text
                         .replace('\t', "    ")
@@ -221,8 +263,28 @@ impl Editor {
         } else {
             lines
         };
+        (lines, msg)
+    }
+
+    fn open_workspace(root: PathBuf, path: Option<PathBuf>, show_tree: bool) -> Editor {
+        let tree = FileTree::new(root);
+        let path = path.or_else(|| tree.first_rebecca_file());
+        let (lines, msg) = Self::read_lines(&path);
         let (rows, cols) = term::size();
-        Editor {
+        let initial_buf = BufferState {
+            path: path.clone(),
+            lines: lines.clone(),
+            dirty: false,
+            cy: 0,
+            cx: 0,
+            want_x: 0,
+            top: 0,
+            left: 0,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            diags: Vec::new(),
+        };
+        let mut ed = Editor {
             lines,
             path,
             dirty: false,
@@ -252,7 +314,204 @@ impl Editor {
             cols,
             quit: false,
             insert_snapshot_taken: false,
+            buffers: vec![initial_buf],
+            active_buf: 0,
+            tree,
+            show_tree,
+            focus: Focus::Editor,
+            fuzzy: None,
+            bottom_tab: BottomTab::Output,
+            panel_selected: 0,
+            problems: Vec::new(),
+            routes: Vec::new(),
+            db_lines: Vec::new(),
+            tab_hits: Vec::new(),
+        };
+        ed.refresh_workspace_panels();
+        ed
+    }
+
+    fn open(path: Option<PathBuf>) -> Editor {
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Self::open_workspace(root, path, false)
+    }
+
+    fn sync_active_to_buffer(&mut self) {
+        if let Some(buf) = self.buffers.get_mut(self.active_buf) {
+            buf.path = self.path.clone();
+            buf.lines = self.lines.clone();
+            buf.dirty = self.dirty;
+            buf.cy = self.cy;
+            buf.cx = self.cx;
+            buf.want_x = self.want_x;
+            buf.top = self.top;
+            buf.left = self.left;
+            buf.undo = self.undo.clone();
+            buf.redo = self.redo.clone();
+            buf.diags = self.diags.clone();
         }
+    }
+
+    fn load_buffer(&mut self, idx: usize) {
+        if idx >= self.buffers.len() {
+            return;
+        }
+        self.active_buf = idx;
+        let buf = self.buffers[idx].clone();
+        self.path = buf.path;
+        self.lines = buf.lines;
+        self.dirty = buf.dirty;
+        self.cy = buf.cy;
+        self.cx = buf.cx;
+        self.want_x = buf.want_x;
+        self.top = buf.top;
+        self.left = buf.left;
+        self.undo = buf.undo;
+        self.redo = buf.redo;
+        self.diags = buf.diags;
+        self.diags_stale = true;
+        self.pending.clear();
+        self.clamp();
+    }
+
+    fn switch_buffer(&mut self, idx: usize) {
+        if idx >= self.buffers.len() || idx == self.active_buf {
+            return;
+        }
+        self.sync_active_to_buffer();
+        self.load_buffer(idx);
+        self.refresh_diags();
+    }
+
+    fn next_buffer(&mut self) {
+        if self.buffers.len() > 1 {
+            let next = (self.active_buf + 1) % self.buffers.len();
+            self.switch_buffer(next);
+        }
+    }
+
+    fn prev_buffer(&mut self) {
+        if self.buffers.len() > 1 {
+            let prev = if self.active_buf == 0 {
+                self.buffers.len() - 1
+            } else {
+                self.active_buf - 1
+            };
+            self.switch_buffer(prev);
+        }
+    }
+
+    fn close_buffer(&mut self, force: bool) {
+        if self.dirty && !force {
+            self.say(
+                "Unsaved changes. :w to save or :bd! to force close.",
+                Tone::Bad,
+            );
+            return;
+        }
+        if self.buffers.len() <= 1 {
+            self.quit = true;
+            return;
+        }
+        self.buffers.remove(self.active_buf);
+        let next = self.active_buf.min(self.buffers.len() - 1);
+        self.load_buffer(next);
+        self.refresh_diags();
+    }
+
+    fn open_file(&mut self, path: PathBuf) {
+        self.sync_active_to_buffer();
+        if let Some(idx) = self
+            .buffers
+            .iter()
+            .position(|b| b.path.as_ref().is_some_and(|p| same_path(p, &path)))
+        {
+            self.load_buffer(idx);
+            self.focus = Focus::Editor;
+            self.refresh_diags();
+            return;
+        }
+        let (lines, msg) = Self::read_lines(&Some(path.clone()));
+        let buf = BufferState {
+            path: Some(path),
+            lines,
+            dirty: false,
+            cy: 0,
+            cx: 0,
+            want_x: 0,
+            top: 0,
+            left: 0,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            diags: Vec::new(),
+        };
+        // Replace an untouched untitled buffer instead of keeping it empty
+        if self.buffers.len() == 1 && self.buffers[0].path.is_none() && !self.buffers[0].dirty {
+            self.buffers[0] = buf;
+            self.load_buffer(0);
+        } else {
+            self.buffers.push(buf);
+            let idx = self.buffers.len() - 1;
+            self.load_buffer(idx);
+        }
+        self.msg = msg;
+        self.focus = Focus::Editor;
+        self.refresh_diags();
+    }
+
+    fn open_at(&mut self, path: PathBuf, line: usize, col: usize) {
+        self.open_file(path);
+        self.cy = line.min(self.lines.len().saturating_sub(1));
+        self.cx = col;
+        self.clamp();
+        self.top = self.cy.saturating_sub(self.text_rows() / 3);
+    }
+
+    fn toggle_tree(&mut self) {
+        self.show_tree = !self.show_tree;
+        if self.show_tree {
+            self.tree.refresh();
+            self.focus = Focus::Tree;
+        } else if self.focus == Focus::Tree {
+            self.focus = Focus::Editor;
+        }
+    }
+
+    fn open_fuzzy(&mut self) {
+        let files = self.tree.all_files();
+        self.fuzzy = Some(FuzzyFinder::open(&self.tree.root, files));
+        self.mode = Mode::Fuzzy;
+    }
+
+    fn refresh_workspace_panels(&mut self) {
+        let active_text = self.text();
+        self.problems = scan_problems(&self.tree.root, self.path.as_deref(), &active_text);
+        self.routes = scan_routes(&self.tree.root);
+        self.db_lines = scan_db_lines(&self.tree.root);
+    }
+
+    fn switch_bottom_tab(&mut self, tab: BottomTab) {
+        if self.show_output && self.bottom_tab == tab {
+            self.show_output = false;
+            if self.focus == Focus::Panel {
+                self.focus = Focus::Editor;
+            }
+            return;
+        }
+        self.bottom_tab = tab;
+        self.show_output = true;
+        self.panel_selected = 0;
+        self.refresh_workspace_panels();
+    }
+
+    fn has_any_dirty(&self) -> bool {
+        if self.dirty {
+            return true;
+        }
+        self.buffers
+            .iter()
+            .enumerate()
+            .any(|(i, b)| i != self.active_buf && b.dirty)
     }
 
     fn text(&self) -> String {
@@ -1163,7 +1422,7 @@ impl Editor {
                 }
             }
             "q" | "quit" => {
-                if self.dirty {
+                if self.has_any_dirty() {
                     self.say(
                         "You have unsaved changes. :w to save, :q! to quit anyway.",
                         Tone::Bad,
@@ -1174,11 +1433,13 @@ impl Editor {
             }
             "q!" => self.quit = true,
             "e" | "edit" if !arg.is_empty() => {
-                if self.dirty {
-                    self.say("Save first (:w), or :e! to throw away changes.", Tone::Bad);
-                    return;
-                }
-                *self = Editor::open(Some(PathBuf::from(arg)));
+                let target = PathBuf::from(arg);
+                let resolved = if target.is_absolute() || target.exists() {
+                    target
+                } else {
+                    self.tree.root.join(target)
+                };
+                self.open_file(resolved);
             }
             "e!" => {
                 let p = if arg.is_empty() {
@@ -1186,21 +1447,91 @@ impl Editor {
                 } else {
                     Some(PathBuf::from(arg))
                 };
-                *self = Editor::open(p);
+                if let Some(path) = p {
+                    let (lines, msg) = Self::read_lines(&Some(path.clone()));
+                    self.path = Some(path);
+                    self.lines = lines;
+                    self.dirty = false;
+                    self.msg = msg;
+                    self.refresh_diags();
+                }
             }
-            "run" | "r" => self.run(),
+            "bn" | "bnext" => self.next_buffer(),
+            "bp" | "bprev" => self.prev_buffer(),
+            "bd" | "bdelete" => self.close_buffer(false),
+            "bd!" => self.close_buffer(true),
+            "tree" | "explore" | "ex" => self.toggle_tree(),
+            "files" | "find" => self.open_fuzzy(),
+            "newfile" if !arg.is_empty() => {
+                let target = self.tree.target_dir().join(arg);
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let initial = if target.extension().and_then(|e| e.to_str()) == Some("rebecca") {
+                    "#define CHILL\n\n"
+                } else {
+                    ""
+                };
+                if let Err(e) = std::fs::write(&target, initial) {
+                    self.say(
+                        format!("Couldn't create {}: {e}", target.display()),
+                        Tone::Bad,
+                    );
+                } else {
+                    self.tree.refresh();
+                    self.open_file(target);
+                }
+            }
+            "newdir" if !arg.is_empty() => {
+                let target = self.tree.target_dir().join(arg);
+                if let Err(e) = std::fs::create_dir_all(&target) {
+                    self.say(format!("Couldn't create dir: {e}"), Tone::Bad);
+                } else {
+                    self.tree.expanded.insert(target);
+                    self.tree.refresh();
+                    self.say(format!("Created folder {arg}"), Tone::Good);
+                }
+            }
+            "rename" if !arg.is_empty() => {
+                if let Some(entry) = self.tree.selected_entry().cloned() {
+                    let dest = entry.path.parent().unwrap_or(&self.tree.root).join(arg);
+                    if let Err(e) = std::fs::rename(&entry.path, &dest) {
+                        self.say(format!("Rename failed: {e}"), Tone::Bad);
+                    } else {
+                        if self
+                            .path
+                            .as_ref()
+                            .is_some_and(|p| same_path(p, &entry.path))
+                        {
+                            self.path = Some(dest.clone());
+                        }
+                        self.tree.refresh();
+                        self.say(format!("Renamed to {arg}"), Tone::Good);
+                    }
+                }
+            }
+            "run" | "r" => {
+                self.bottom_tab = BottomTab::Output;
+                self.run();
+            }
             "stop" => {
                 self.stop_child();
                 self.say("Stopped.", Tone::Info);
             }
-            "out" | "output" => self.show_output = !self.show_output,
+            "out" | "output" => self.switch_bottom_tab(BottomTab::Output),
+            "problems" | "diag" | "diags" => self.switch_bottom_tab(BottomTab::Problems),
+            "routes" => self.switch_bottom_tab(BottomTab::Routes),
+            "db" => self.switch_bottom_tab(BottomTab::Db),
             "clear" => self.output.lock().unwrap().clear(),
             "check" => {
                 self.refresh_diags();
-                let n = self.diags.len();
+                self.refresh_workspace_panels();
+                let n = self.problems.len();
                 if n == 0 {
-                    self.say("✔ No problems.", Tone::Good);
+                    self.say("✔ No problems in project.", Tone::Good);
                 } else {
+                    self.bottom_tab = BottomTab::Problems;
+                    self.show_output = true;
                     self.say(
                         format!(
                             "✖ {n} problem{}. ]d jumps to the next one.",
@@ -1211,16 +1542,15 @@ impl Editor {
                 }
             }
             "gen" | "g" | "generate" => {
+                self.bottom_tab = BottomTab::Output;
                 let mut args = vec!["generate".to_string()];
                 args.extend(arg.split_whitespace().map(String::from));
                 self.out(format!("▶ rebecca {}", args.join(" ")));
                 self.spawn(&args, false);
-            }
-            "routes" => {
-                self.out("▶ rebecca routes");
-                self.spawn(&["routes".into()], false);
+                self.tree.refresh();
             }
             "snip" | "snippets" => {
+                self.bottom_tab = BottomTab::Output;
                 self.output.lock().unwrap().clear();
                 self.out("Snippets: type the word, then press Tab");
                 for (k, _, d) in snippets::SNIPPETS {
@@ -1229,6 +1559,7 @@ impl Editor {
                 self.show_output = true;
             }
             "help" | "h" => {
+                self.bottom_tab = BottomTab::Output;
                 self.output.lock().unwrap().clear();
                 for l in HELP.lines() {
                     self.out(l);
@@ -1244,16 +1575,351 @@ impl Editor {
     // ----- keys -----
 
     fn handle(&mut self, key: Key) {
+        if let Key::Mouse(ev) = key {
+            self.handle_mouse(ev);
+            return;
+        }
+        // Global IDE shortcuts when not typing in Command/Search/Fuzzy
+        if !matches!(self.mode, Mode::Command | Mode::Search | Mode::Fuzzy) {
+            match key {
+                Key::Ctrl('b') => {
+                    self.toggle_tree();
+                    return;
+                }
+                Key::Ctrl('p') if self.mode != Mode::Insert => {
+                    self.open_fuzzy();
+                    return;
+                }
+                Key::Ctrl('j') if self.mode != Mode::Insert => {
+                    if self.show_output && self.focus == Focus::Panel {
+                        self.show_output = false;
+                        self.focus = Focus::Editor;
+                    } else {
+                        self.show_output = true;
+                        self.focus = Focus::Panel;
+                        self.refresh_workspace_panels();
+                    }
+                    return;
+                }
+                Key::F(2) => {
+                    self.switch_bottom_tab(BottomTab::Problems);
+                    return;
+                }
+                Key::F(3) => {
+                    self.switch_bottom_tab(BottomTab::Routes);
+                    return;
+                }
+                Key::F(4) => {
+                    self.switch_bottom_tab(BottomTab::Db);
+                    return;
+                }
+                Key::F(5) => {
+                    self.bottom_tab = BottomTab::Output;
+                    self.run();
+                    return;
+                }
+                _ => {}
+            }
+        }
         match self.mode {
+            Mode::Fuzzy => self.fuzzy_key(key),
             Mode::Insert => self.insert_key(key),
             Mode::Command | Mode::Search => self.line_input_key(key),
             Mode::Visual | Mode::VisualLine => self.visual_key(key),
-            Mode::Normal => self.normal_key(key),
+            Mode::Normal => match self.focus {
+                Focus::Tree => self.tree_key(key),
+                Focus::Panel => self.panel_key(key),
+                Focus::Editor => self.normal_key(key),
+            },
         }
         if self.mode != Mode::Insert {
             self.completions.clear();
         }
         self.clamp();
+    }
+
+    fn fuzzy_key(&mut self, key: Key) {
+        let Some(mut fuzzy) = self.fuzzy.take() else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        match key {
+            Key::Esc => {
+                self.mode = Mode::Normal;
+                return;
+            }
+            Key::Enter => {
+                self.mode = Mode::Normal;
+                if let Some(p) = fuzzy.selected_path() {
+                    self.open_file(p);
+                }
+                return;
+            }
+            Key::Up | Key::Ctrl('k') | Key::Ctrl('p') => {
+                fuzzy.selected = fuzzy.selected.saturating_sub(1);
+            }
+            Key::Down | Key::Ctrl('j') | Key::Ctrl('n') => {
+                if fuzzy.selected + 1 < fuzzy.matches.len() {
+                    fuzzy.selected += 1;
+                }
+            }
+            Key::Backspace => {
+                fuzzy.query.pop();
+                fuzzy.update(&self.tree.root);
+            }
+            Key::Char(c) if !c.is_control() => {
+                fuzzy.query.push(c);
+                fuzzy.update(&self.tree.root);
+            }
+            _ => {}
+        }
+        self.fuzzy = Some(fuzzy);
+    }
+
+    fn tree_key(&mut self, key: Key) {
+        match key {
+            Key::Esc | Key::Ctrl('l') | Key::Ctrl('w') | Key::Tab => {
+                self.focus = Focus::Editor;
+            }
+            Key::Char('j') | Key::Down => self.tree.move_down(),
+            Key::Char('k') | Key::Up => self.tree.move_up(),
+            Key::Char('h') | Key::Left => self.tree.collapse_current(),
+            Key::Enter | Key::Char('l') | Key::Char('o') | Key::Right => {
+                if let Some(entry) = self.tree.selected_entry().cloned() {
+                    if entry.is_dir {
+                        self.tree.toggle_dir(&entry.path);
+                    } else {
+                        self.open_file(entry.path);
+                    }
+                }
+            }
+            Key::Char('a') => {
+                self.mode = Mode::Command;
+                self.input = "newfile ".into();
+            }
+            Key::Char('A') => {
+                self.mode = Mode::Command;
+                self.input = "newdir ".into();
+            }
+            Key::Char('r') => {
+                if let Some(entry) = self.tree.selected_entry() {
+                    self.mode = Mode::Command;
+                    self.input = format!("rename {}", entry.name);
+                }
+            }
+            Key::Char('d') => {
+                if let Some(entry) = self.tree.selected_entry().cloned() {
+                    let res = if entry.is_dir {
+                        std::fs::remove_dir_all(&entry.path)
+                    } else {
+                        std::fs::remove_file(&entry.path)
+                    };
+                    match res {
+                        Ok(()) => {
+                            self.tree.refresh();
+                            self.say(format!("Deleted {}", entry.name), Tone::Info);
+                        }
+                        Err(e) => self.say(format!("Delete failed: {e}"), Tone::Bad),
+                    }
+                }
+            }
+            Key::Char('R') => {
+                self.tree.refresh();
+                self.say("Refreshed file tree.", Tone::Info);
+            }
+            Key::Char(':') => {
+                self.mode = Mode::Command;
+                self.input.clear();
+            }
+            _ => {}
+        }
+    }
+
+    fn panel_key(&mut self, key: Key) {
+        match key {
+            Key::Esc | Key::Ctrl('k') | Key::Ctrl('w') | Key::Tab => {
+                self.focus = Focus::Editor;
+            }
+            Key::Char('1') => {
+                self.bottom_tab = BottomTab::Output;
+                self.panel_selected = 0;
+            }
+            Key::Char('2') => {
+                self.bottom_tab = BottomTab::Problems;
+                self.panel_selected = 0;
+                self.refresh_workspace_panels();
+            }
+            Key::Char('3') => {
+                self.bottom_tab = BottomTab::Routes;
+                self.panel_selected = 0;
+                self.refresh_workspace_panels();
+            }
+            Key::Char('4') => {
+                self.bottom_tab = BottomTab::Db;
+                self.panel_selected = 0;
+                self.refresh_workspace_panels();
+            }
+            Key::Char('j') | Key::Down => {
+                let max = match self.bottom_tab {
+                    BottomTab::Problems => self.problems.len(),
+                    BottomTab::Routes => self.routes.len(),
+                    _ => 0,
+                };
+                if self.panel_selected + 1 < max {
+                    self.panel_selected += 1;
+                }
+            }
+            Key::Char('k') | Key::Up => {
+                self.panel_selected = self.panel_selected.saturating_sub(1);
+            }
+            Key::Enter => match self.bottom_tab {
+                BottomTab::Problems => {
+                    if let Some(p) = self.problems.get(self.panel_selected).cloned() {
+                        self.open_at(p.path, p.line, p.col);
+                    }
+                }
+                BottomTab::Routes => {
+                    if let Some(r) = self.routes.get(self.panel_selected).cloned() {
+                        self.open_at(r.file, r.line, 0);
+                    }
+                }
+                _ => {}
+            },
+            Key::Char('q') => {
+                self.show_output = false;
+                self.focus = Focus::Editor;
+            }
+            Key::Char(':') => {
+                self.mode = Mode::Command;
+                self.input.clear();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_mouse(&mut self, ev: MouseEvent) {
+        let tw = self.tree_width();
+        let text_rows = self.text_rows();
+        let panel_top = 2 + text_rows; // 1-based row of panel header
+        let orows = self.output_rows();
+
+        match ev.kind {
+            MouseKind::ScrollUp => {
+                if tw > 0 && ev.col <= tw {
+                    self.tree.scroll = self.tree.scroll.saturating_sub(3);
+                } else {
+                    self.top = self.top.saturating_sub(3);
+                    if self.cy >= self.top + text_rows {
+                        self.cy = self.top + text_rows.saturating_sub(1);
+                    }
+                }
+                return;
+            }
+            MouseKind::ScrollDown => {
+                if tw > 0 && ev.col <= tw {
+                    if self.tree.scroll + 3 < self.tree.entries.len() {
+                        self.tree.scroll += 3;
+                    }
+                } else if self.top + 3 < self.lines.len() {
+                    self.top += 3;
+                    if self.cy < self.top {
+                        self.cy = self.top;
+                    }
+                }
+                return;
+            }
+            MouseKind::LeftDown => {}
+        }
+
+        // Row 1: Top buffer tab bar
+        if ev.row == 1 {
+            if ev.col <= 4 {
+                self.toggle_tree();
+                return;
+            }
+            for &(s, e, idx) in &self.tab_hits.clone() {
+                if ev.col >= s && ev.col <= e {
+                    self.switch_buffer(idx);
+                    self.focus = Focus::Editor;
+                    return;
+                }
+            }
+            return;
+        }
+
+        // Bottom panel clicks
+        if orows > 0 && ev.row >= panel_top && ev.row < panel_top + orows {
+            if ev.row == panel_top {
+                if ev.col >= self.cols.saturating_sub(4) {
+                    self.show_output = false;
+                    self.focus = Focus::Editor;
+                } else if ev.col <= 11 {
+                    self.bottom_tab = BottomTab::Output;
+                    self.focus = Focus::Panel;
+                } else if ev.col <= 26 {
+                    self.bottom_tab = BottomTab::Problems;
+                    self.focus = Focus::Panel;
+                    self.refresh_workspace_panels();
+                } else if ev.col <= 40 {
+                    self.bottom_tab = BottomTab::Routes;
+                    self.focus = Focus::Panel;
+                    self.refresh_workspace_panels();
+                } else if ev.col <= 48 {
+                    self.bottom_tab = BottomTab::Db;
+                    self.focus = Focus::Panel;
+                    self.refresh_workspace_panels();
+                }
+                return;
+            }
+            let item_idx = ev.row - panel_top - 1;
+            self.panel_selected = item_idx;
+            match self.bottom_tab {
+                BottomTab::Problems => {
+                    if let Some(p) = self.problems.get(item_idx).cloned() {
+                        self.open_at(p.path, p.line, p.col);
+                    }
+                }
+                BottomTab::Routes => {
+                    if let Some(r) = self.routes.get(item_idx).cloned() {
+                        self.open_at(r.file, r.line, 0);
+                    }
+                }
+                _ => {
+                    self.focus = Focus::Panel;
+                }
+            }
+            return;
+        }
+
+        // File tree sidebar click
+        if tw > 0 && ev.col <= tw && ev.row >= 2 && ev.row < panel_top {
+            self.focus = Focus::Tree;
+            // Row 2 is the sidebar header ("EXPLORER")
+            if ev.row >= 3 {
+                let idx = self.tree.scroll + (ev.row - 3);
+                if let Some(entry) = self.tree.entries.get(idx).cloned() {
+                    self.tree.selected = idx;
+                    if entry.is_dir {
+                        self.tree.toggle_dir(&entry.path);
+                    } else {
+                        self.open_file(entry.path);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Main editor click
+        if ev.row >= 2 && ev.row < panel_top {
+            self.focus = Focus::Editor;
+            let gutter = self.lines.len().to_string().len().max(3) + 3;
+            let target_y = (self.top + (ev.row - 2)).min(self.lines.len().saturating_sub(1));
+            let editor_x = ev.col.saturating_sub(tw + gutter + 1);
+            self.cy = target_y;
+            self.cx = self.left + editor_x;
+            self.clamp();
+            self.want_x = self.cx;
+        }
     }
 
     fn line_input_key(&mut self, key: Key) {
@@ -1817,7 +2483,17 @@ impl Editor {
             }
             Key::Ctrl('u') | Key::PageUp => self.cy = self.cy.saturating_sub(self.text_rows() / 2),
             Key::Ctrl('s') => {
-                self.save(None);
+                if self.save(None) {
+                    self.tree.refresh();
+                    self.refresh_workspace_panels();
+                }
+            }
+            Key::Ctrl('h') | Key::Ctrl('w') => {
+                if self.show_tree {
+                    self.focus = Focus::Tree;
+                } else {
+                    self.toggle_tree();
+                }
             }
             Key::F(5) => self.run(),
             Key::Esc => self.pending.clear(),
@@ -1853,6 +2529,14 @@ impl Editor {
             ("g", Key::Char('g')) => {
                 self.cy = (count - 1).min(self.lines.len() - 1);
                 self.cx = indent_of(self.line());
+                return;
+            }
+            ("g", Key::Char('t')) => {
+                self.next_buffer();
+                return;
+            }
+            ("g", Key::Char('T')) => {
+                self.prev_buffer();
                 return;
             }
             ("z", Key::Char('z')) => {
@@ -1983,6 +2667,14 @@ impl Editor {
 
     // ----- drawing -----
 
+    fn tree_width(&self) -> usize {
+        if self.show_tree && self.cols >= 64 {
+            26
+        } else {
+            0
+        }
+    }
+
     fn output_rows(&self) -> usize {
         if self.show_output {
             (self.rows / 3).clamp(4, 14)
@@ -1992,14 +2684,352 @@ impl Editor {
     }
 
     fn text_rows(&self) -> usize {
-        self.rows.saturating_sub(2 + self.output_rows()).max(1)
+        // 1 top tab bar + 1 status bar + 1 message line + bottom panel
+        self.rows.saturating_sub(3 + self.output_rows()).max(1)
+    }
+
+    fn draw_tab_bar(&mut self, out: &mut String) {
+        self.tab_hits.clear();
+        let bar_bg = "\x1b[48;2;24;24;37m";
+        out.push_str("\x1b[0m");
+        out.push_str(bar_bg);
+        let tree_btn = if self.show_tree {
+            "\x1b[1;38;2;137;180;250m ≡ \x1b[0m"
+        } else {
+            "\x1b[38;2;108;112;134m ≡ \x1b[0m"
+        };
+        out.push_str(tree_btn);
+        out.push_str(bar_bg);
+        out.push_str("\x1b[38;2;69;71;90m│");
+        let mut col = 5usize; // 1-based next col
+
+        let active_path = self.path.clone();
+        let active_dirty = self.dirty;
+        let buf_count = self.buffers.len();
+        for i in 0..buf_count {
+            let (path, dirty) = if i == self.active_buf {
+                (active_path.as_ref(), active_dirty)
+            } else {
+                (self.buffers[i].path.as_ref(), self.buffers[i].dirty)
+            };
+            let label = path
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "[untitled]".into());
+            let dot = if dirty { " ●" } else { "" };
+            let text = format!(" {label}{dot} ");
+            let width = text.chars().count();
+            if col + width + 2 >= self.cols {
+                break;
+            }
+            let start = col;
+            let end = col + width - 1;
+            self.tab_hits.push((start, end, i));
+            if i == self.active_buf {
+                out.push_str("\x1b[48;2;30;30;46m\x1b[1;38;2;205;214;244m");
+                out.push_str(&text);
+                out.push_str("\x1b[0m");
+                out.push_str(bar_bg);
+            } else {
+                out.push_str("\x1b[38;2;147;153;178m");
+                out.push_str(&text);
+            }
+            out.push_str("\x1b[38;2;69;71;90m│");
+            col += width + 1;
+        }
+        let hint = " Ctrl-B tree · Ctrl-P files · Ctrl-J panel ";
+        let hint_len = hint.chars().count();
+        if col + hint_len < self.cols {
+            let pad = self.cols - col - hint_len;
+            out.push_str(&" ".repeat(pad));
+            out.push_str("\x1b[38;2;88;91;112m");
+            out.push_str(hint);
+        }
+        out.push_str("\x1b[K\x1b[0m\r\n");
+    }
+
+    fn draw_tree_cell(&mut self, row: usize, tw: usize, out: &mut String) {
+        let tree_bg = "\x1b[48;2;24;24;37m";
+        let inner_w = tw.saturating_sub(1);
+        out.push_str("\x1b[0m");
+        out.push_str(tree_bg);
+        if row == 0 {
+            let root_name = self
+                .tree
+                .root
+                .file_name()
+                .map(|n| n.to_string_lossy().to_uppercase())
+                .unwrap_or_else(|| "WORKSPACE".into());
+            let title: String = format!(" ✦ {root_name}").chars().take(inner_w).collect();
+            let pad = inner_w.saturating_sub(title.chars().count());
+            let header_fg = if self.focus == Focus::Tree {
+                "\x1b[1;38;2;203;166;247m"
+            } else {
+                "\x1b[1;38;2;137;180;250m"
+            };
+            out.push_str(&format!(
+                "{header_fg}{title}{}\x1b[0m{tree_bg}\x1b[38;2;69;71;90m│",
+                " ".repeat(pad)
+            ));
+            return;
+        }
+        let idx = self.tree.scroll + (row - 1);
+        if let Some(entry) = self.tree.entries.get(idx) {
+            let is_sel = idx == self.tree.selected;
+            let is_open = self
+                .path
+                .as_ref()
+                .is_some_and(|p| same_path(p, &entry.path));
+            let indent = "  ".repeat(entry.depth.min(5));
+            let icon = if entry.is_dir {
+                if entry.expanded {
+                    "▾ "
+                } else {
+                    "▸ "
+                }
+            } else if entry.name.ends_with(".rebecca") {
+                "✦ "
+            } else {
+                "· "
+            };
+            let raw = format!(" {indent}{icon}{}", entry.name);
+            let clipped: String = raw.chars().take(inner_w).collect();
+            let pad = inner_w.saturating_sub(clipped.chars().count());
+            let row_bg = if is_sel && self.focus == Focus::Tree {
+                "\x1b[48;2;69;71;110m"
+            } else if is_sel {
+                "\x1b[48;2;49;50;68m"
+            } else {
+                tree_bg
+            };
+            let fg = if entry.is_dir {
+                "\x1b[38;2;137;180;250m"
+            } else if is_open {
+                "\x1b[1;38;2;166;227;161m"
+            } else if entry.name.ends_with(".rebecca") {
+                "\x1b[38;2;245;194;231m"
+            } else {
+                "\x1b[38;2;186;194;222m"
+            };
+            out.push_str(&format!(
+                "{row_bg}{fg}{clipped}{}\x1b[0m{tree_bg}\x1b[38;2;69;71;90m│",
+                " ".repeat(pad)
+            ));
+        } else {
+            out.push_str(&format!("{}\x1b[38;2;69;71;90m│", " ".repeat(inner_w)));
+        }
+    }
+
+    fn draw_bottom_panel(&self, orows: usize, out: &mut String) {
+        let pbg = "\x1b[48;2;24;24;37m";
+        let active_fg = "\x1b[1;38;2;17;17;27;48;2;137;180;250m";
+        let inactive_fg = "\x1b[0m\x1b[48;2;24;24;37m\x1b[38;2;147;153;178m";
+        let tab = |t: BottomTab, label: String| {
+            if self.bottom_tab == t {
+                format!("{active_fg} {label} \x1b[0m{pbg}")
+            } else {
+                format!("{inactive_fg} {label} ")
+            }
+        };
+        let running = match &self.child {
+            Some((_, true)) => " ●",
+            Some(_) => " …",
+            None => "",
+        };
+        let header = format!(
+            "{}{}{}{}",
+            tab(BottomTab::Output, format!("Output{running}")),
+            tab(
+                BottomTab::Problems,
+                format!("Problems ({})", self.problems.len())
+            ),
+            tab(BottomTab::Routes, format!("Routes ({})", self.routes.len())),
+            tab(BottomTab::Db, "DB".into()),
+        );
+        let right = if self.focus == Focus::Panel {
+            " Enter jump · 1-4 tabs · q hide [×] "
+        } else {
+            " F2-F5 tabs · Ctrl-J focus [×] "
+        };
+        let used = paint_raw(&header).chars().count() + right.chars().count();
+        let pad = self.cols.saturating_sub(used);
+        out.push_str(&format!(
+            "\x1b[0m{pbg}{header}\x1b[38;2;69;71;90m{}\x1b[38;2;108;112;134m{right}\x1b[K\r\n",
+            "─".repeat(pad)
+        ));
+
+        let body_rows = orows.saturating_sub(1);
+        match self.bottom_tab {
+            BottomTab::Output => {
+                let lines = self.output.lock().unwrap().clone();
+                let start = lines.len().saturating_sub(body_rows);
+                for i in 0..body_rows {
+                    let text = lines.get(start + i).map(String::as_str).unwrap_or("");
+                    let color = if text.starts_with("error") || text.contains("✖") {
+                        "\x1b[38;2;243;139;168m"
+                    } else if text.starts_with('▶') || text.starts_with('✔') {
+                        "\x1b[38;2;166;227;161m"
+                    } else if text.trim_start().starts_with("hint:") {
+                        "\x1b[38;2;148;226;213m"
+                    } else {
+                        "\x1b[38;2;186;194;222m"
+                    };
+                    let clipped: String = text.chars().take(self.cols.saturating_sub(1)).collect();
+                    out.push_str(&format!("{pbg}{color} {clipped}\x1b[K\r\n"));
+                }
+            }
+            BottomTab::Problems => {
+                for i in 0..body_rows {
+                    if let Some(p) = self.problems.get(i) {
+                        let sel_bg = if self.focus == Focus::Panel && i == self.panel_selected {
+                            "\x1b[48;2;69;71;110m"
+                        } else {
+                            pbg
+                        };
+                        let loc = format!("{}:{}:{}", p.display, p.line + 1, p.col + 1);
+                        let hint = p
+                            .hint
+                            .as_deref()
+                            .map(|h| format!(" — {h}"))
+                            .unwrap_or_default();
+                        let line = format!("✖ {loc}  {}{hint}", p.message);
+                        let clipped: String =
+                            line.chars().take(self.cols.saturating_sub(2)).collect();
+                        out.push_str(&format!(
+                            "{sel_bg}\x1b[38;2;243;139;168m {clipped}\x1b[K\r\n"
+                        ));
+                    } else if i == 0 {
+                        out.push_str(&format!(
+                            "{pbg}\x1b[38;2;166;227;161m ✔ No problems across workspace.\x1b[K\r\n"
+                        ));
+                    } else {
+                        out.push_str(&format!("{pbg}\x1b[K\r\n"));
+                    }
+                }
+            }
+            BottomTab::Routes => {
+                for i in 0..body_rows {
+                    if let Some(r) = self.routes.get(i) {
+                        let sel_bg = if self.focus == Focus::Panel && i == self.panel_selected {
+                            "\x1b[48;2;69;71;110m"
+                        } else {
+                            pbg
+                        };
+                        let mcolor = match r.method.as_str() {
+                            "GET" => "\x1b[1;38;2;166;227;161m",
+                            "POST" => "\x1b[1;38;2;249;226;175m",
+                            "DELETE" => "\x1b[1;38;2;243;139;168m",
+                            _ => "\x1b[1;38;2;137;180;250m",
+                        };
+                        let rest = format!("  {:<24} {}:{}", r.path, r.display_file, r.line + 1);
+                        let clipped: String =
+                            rest.chars().take(self.cols.saturating_sub(9)).collect();
+                        out.push_str(&format!(
+                            "{sel_bg} {mcolor}{:<6}\x1b[0m{sel_bg}\x1b[38;2;205;214;244m{clipped}\x1b[K\r\n",
+                            r.method
+                        ));
+                    } else if i == 0 {
+                        out.push_str(&format!(
+                            "{pbg}\x1b[38;2;147;153;178m No chill routes found in this folder.\x1b[K\r\n"
+                        ));
+                    } else {
+                        out.push_str(&format!("{pbg}\x1b[K\r\n"));
+                    }
+                }
+            }
+            BottomTab::Db => {
+                for i in 0..body_rows {
+                    let line = self.db_lines.get(i).map(String::as_str).unwrap_or("");
+                    let clipped: String = line.chars().take(self.cols.saturating_sub(2)).collect();
+                    out.push_str(&format!("{pbg}\x1b[38;2;148;226;213m {clipped}\x1b[K\r\n"));
+                }
+            }
+        }
+    }
+
+    fn draw_fuzzy_modal(&self, out: &mut String) {
+        let Some(fuzzy) = &self.fuzzy else {
+            return;
+        };
+        let box_w = self.cols.saturating_sub(10).clamp(30, 68);
+        let box_h = (fuzzy.matches.len().max(1) + 4).min(self.rows.saturating_sub(4));
+        let start_col = (self.cols.saturating_sub(box_w)) / 2 + 1;
+        let start_row = 3usize;
+        let inner = box_w.saturating_sub(2);
+        let mbg = "\x1b[48;2;24;24;37m";
+        let border = "\x1b[38;2;203;166;247m";
+
+        // Top border
+        let title = " Find File (Ctrl-P) ";
+        let rem = inner.saturating_sub(title.chars().count());
+        out.push_str(&format!(
+            "\x1b[{start_row};{start_col}H\x1b[0m{mbg}{border}╭{title}{}╮",
+            "─".repeat(rem)
+        ));
+        // Search input row
+        let prompt = format!(" > {}", fuzzy.query);
+        let clipped_q: String = prompt.chars().take(inner).collect();
+        let qpad = inner.saturating_sub(clipped_q.chars().count());
+        out.push_str(&format!(
+            "\x1b[{};{start_col}H{mbg}{border}│\x1b[38;2;205;214;244m{clipped_q}{}{border}│",
+            start_row + 1,
+            " ".repeat(qpad)
+        ));
+        // Separator
+        out.push_str(&format!(
+            "\x1b[{};{start_col}H{mbg}{border}├{}┤",
+            start_row + 2,
+            "─".repeat(inner)
+        ));
+        // Results
+        let list_rows = box_h.saturating_sub(4);
+        for i in 0..list_rows {
+            let r = start_row + 3 + i;
+            if let Some((_, rel)) = fuzzy.matches.get(i) {
+                let row_bg = if i == fuzzy.selected {
+                    "\x1b[48;2;69;71;110m"
+                } else {
+                    mbg
+                };
+                let fg = if rel.ends_with(".rebecca") {
+                    "\x1b[38;2;245;194;231m"
+                } else {
+                    "\x1b[38;2;205;214;244m"
+                };
+                let label: String = format!(" {rel}").chars().take(inner).collect();
+                let pad = inner.saturating_sub(label.chars().count());
+                out.push_str(&format!(
+                    "\x1b[{r};{start_col}H{mbg}{border}│{row_bg}{fg}{label}{}{mbg}{border}│",
+                    " ".repeat(pad)
+                ));
+            } else if i == 0 {
+                let msg = " No matching files";
+                let pad = inner.saturating_sub(msg.len());
+                out.push_str(&format!(
+                    "\x1b[{r};{start_col}H{mbg}{border}│\x1b[38;2;108;112;134m{msg}{}{border}│",
+                    " ".repeat(pad)
+                ));
+            } else {
+                out.push_str(&format!(
+                    "\x1b[{r};{start_col}H{mbg}{border}│{}│",
+                    " ".repeat(inner)
+                ));
+            }
+        }
+        // Bottom border
+        out.push_str(&format!(
+            "\x1b[{};{start_col}H{mbg}{border}╰{}╯\x1b[0m",
+            start_row + 3 + list_rows,
+            "─".repeat(inner)
+        ));
     }
 
     fn draw(&mut self) {
         (self.rows, self.cols) = term::size();
         let rows = self.text_rows();
+        let tw = self.tree_width();
         let gutter = self.lines.len().to_string().len().max(3) + 3;
-        let width = self.cols.saturating_sub(gutter).max(1);
+        let width = self.cols.saturating_sub(tw + gutter).max(1);
         if self.cy < self.top {
             self.top = self.cy;
         }
@@ -2012,8 +3042,20 @@ impl Editor {
         if self.cx >= self.left + width {
             self.left = self.cx + 1 - width;
         }
+        // Keep selected file tree entry scrolled into view
+        let tree_visible = rows.saturating_sub(1).max(1);
+        if self.tree.selected < self.tree.scroll {
+            self.tree.scroll = self.tree.selected;
+        }
+        if self.tree.selected >= self.tree.scroll + tree_visible {
+            self.tree.scroll = self.tree.selected + 1 - tree_visible;
+        }
+
         let mut out = String::with_capacity(self.rows * self.cols * 4);
         out.push_str("\x1b[?25l\x1b[H");
+        // Row 1: Top buffer tab bar
+        self.draw_tab_bar(&mut out);
+
         let bg = "\x1b[48;2;30;30;46m";
         let mut in_comment = false;
         for l in &self.lines[..self.top.min(self.lines.len())] {
@@ -2023,6 +3065,9 @@ impl Editor {
             matches!(self.mode, Mode::Visual | Mode::VisualLine).then(|| self.visual_range());
         let needle: Vec<char> = self.search.as_deref().unwrap_or("").chars().collect();
         for row in 0..rows {
+            if tw > 0 {
+                self.draw_tree_cell(row, tw, &mut out);
+            }
             let y = self.top + row;
             out.push_str(bg);
             if y >= self.lines.len() {
@@ -2094,44 +3139,22 @@ impl Editor {
             }
             out.push_str(&format!("\x1b[0m{bg}\x1b[K\r\n"));
         }
-        // Output panel
+        // Bottom switchable IDE panel
         let orows = self.output_rows();
         if orows > 0 {
-            let running = match &self.child {
-                Some((_, true)) => " ● running",
-                Some(_) => " ● working",
-                None => "",
-            };
-            let title = format!(" output{running} · :out to hide · :stop ");
-            out.push_str(&format!(
-                "\x1b[0m\x1b[48;2;24;24;37m\x1b[38;2;137;180;250m{title}{}\x1b[K\r\n",
-                "─".repeat(self.cols.saturating_sub(title.chars().count()))
-            ));
-            let lines = self.output.lock().unwrap().clone();
-            let start = lines.len().saturating_sub(orows - 1);
-            for i in 0..orows - 1 {
-                let text = lines.get(start + i).map(String::as_str).unwrap_or("");
-                let color = if text.starts_with("error") || text.contains("✖") {
-                    "\x1b[38;2;243;139;168m"
-                } else if text.starts_with('▶') || text.starts_with('✔') {
-                    "\x1b[38;2;166;227;161m"
-                } else if text.trim_start().starts_with("hint:") {
-                    "\x1b[38;2;148;226;213m"
-                } else {
-                    "\x1b[38;2;186;194;222m"
-                };
-                let clipped: String = text.chars().take(self.cols.saturating_sub(1)).collect();
-                out.push_str(&format!("\x1b[48;2;24;24;37m{color} {clipped}\x1b[K\r\n"));
-            }
+            self.draw_bottom_panel(orows, &mut out);
         }
         // Status bar
-        let (mode, color) = match self.mode {
-            Mode::Normal => ("NORMAL", "137;180;250"),
-            Mode::Insert => ("INSERT", "166;227;161"),
-            Mode::Visual => ("VISUAL", "203;166;247"),
-            Mode::VisualLine => ("V-LINE", "203;166;247"),
-            Mode::Command => ("COMMAND", "250;179;135"),
-            Mode::Search => ("SEARCH", "249;226;175"),
+        let (mode, color) = match (self.mode, self.focus) {
+            (Mode::Fuzzy, _) => ("FIND", "203;166;247"),
+            (Mode::Insert, _) => ("INSERT", "166;227;161"),
+            (Mode::Visual, _) => ("VISUAL", "203;166;247"),
+            (Mode::VisualLine, _) => ("V-LINE", "203;166;247"),
+            (Mode::Command, _) => ("COMMAND", "250;179;135"),
+            (Mode::Search, _) => ("SEARCH", "249;226;175"),
+            (Mode::Normal, Focus::Tree) => ("TREE", "203;166;247"),
+            (Mode::Normal, Focus::Panel) => ("PANEL", "148;226;213"),
+            (Mode::Normal, Focus::Editor) => ("NORMAL", "137;180;250"),
         };
         let text = self
             .lines
@@ -2142,7 +3165,12 @@ impl Editor {
         let name = self
             .path
             .as_ref()
-            .map(|p| p.display().to_string())
+            .map(|p| {
+                p.strip_prefix(&self.tree.root)
+                    .unwrap_or(p)
+                    .display()
+                    .to_string()
+            })
             .unwrap_or_else(|| "[untitled]".into());
         let errs = self.diags.len();
         let left = format!(
@@ -2178,6 +3206,11 @@ impl Editor {
         match self.mode {
             Mode::Command => out.push_str(&format!("\x1b[38;2;205;214;244m:{}", self.input)),
             Mode::Search => out.push_str(&format!("\x1b[38;2;205;214;244m/{}", self.input)),
+            _ if self.focus == Focus::Tree => {
+                out.push_str(
+                    "\x1b[38;2;186;194;222mTree: Enter/l open · h collapse · a new file · A new dir · r rename · d delete · Esc editor",
+                );
+            }
             _ => {
                 let here = self.diags.iter().find(|d| d.line == self.cy);
                 let line = match here {
@@ -2206,8 +3239,8 @@ impl Editor {
         // Completion popup
         if self.mode == Mode::Insert && !self.completions.is_empty() {
             let (a, _) = self.word_before_cursor();
-            let sy = self.cy - self.top + 2;
-            let sx = gutter + a.saturating_sub(self.left) + 1;
+            let sy = self.cy - self.top + 3; // +1 tab bar +1 below cursor
+            let sx = tw + gutter + a.saturating_sub(self.left) + 1;
             let w = self
                 .completions
                 .iter()
@@ -2217,7 +3250,7 @@ impl Editor {
                 + 10;
             for (i, c) in self.completions.iter().enumerate() {
                 let row = sy + i;
-                if row > rows {
+                if row > rows + 1 {
                     break;
                 }
                 let kind = if snippets::find(c).is_some() {
@@ -2239,58 +3272,87 @@ impl Editor {
                 out.push_str(&format!("\x1b[{row};{sx}H{sel}\x1b[38;2;205;214;244m {c:<cw$}\x1b[38;2;108;112;134m{kind:>4} \x1b[0m", cw = w - 7));
             }
         }
-        // Cursor
-        let (cr, cc) = match self.mode {
-            Mode::Command | Mode::Search => (self.rows, self.input.chars().count() + 2),
-            _ => (self.cy - self.top + 1, gutter + self.cx - self.left + 1),
+        // Floating fuzzy file finder modal
+        if self.mode == Mode::Fuzzy {
+            self.draw_fuzzy_modal(&mut out);
+        }
+        // Cursor placement
+        let (cr, cc, show_cursor) = match self.mode {
+            Mode::Command | Mode::Search => (self.rows, self.input.chars().count() + 2, true),
+            Mode::Fuzzy => {
+                let box_w = self.cols.saturating_sub(10).clamp(30, 68);
+                let start_col = (self.cols.saturating_sub(box_w)) / 2 + 1;
+                let qlen = self
+                    .fuzzy
+                    .as_ref()
+                    .map(|f| f.query.chars().count())
+                    .unwrap_or(0);
+                (4, start_col + 4 + qlen, true)
+            }
+            _ if self.focus != Focus::Editor => (self.rows, 1, false),
+            _ => (
+                self.cy - self.top + 2,
+                tw + gutter + self.cx - self.left + 1,
+                true,
+            ),
         };
-        let shape = if self.mode == Mode::Insert {
-            "\x1b[6 q"
-        } else {
-            "\x1b[2 q"
-        };
-        out.push_str(&format!("\x1b[{cr};{cc}H{shape}\x1b[?25h"));
+        if show_cursor {
+            let shape = if matches!(self.mode, Mode::Insert | Mode::Fuzzy) {
+                "\x1b[6 q"
+            } else {
+                "\x1b[2 q"
+            };
+            out.push_str(&format!("\x1b[{cr};{cc}H{shape}\x1b[?25h"));
+        }
         let mut stdout = io::stdout();
         let _ = stdout.write_all(out.as_bytes());
         let _ = stdout.flush();
     }
 }
 
-const HELP: &str = "rebecca edit
+const HELP: &str = "rebecca edit (TUI IDE)
+  IDE        Ctrl-B toggle file tree · Ctrl-P fuzzy file finder · Ctrl-J bottom panel
+  Tabs       gt / gT next/prev tab · :bn :bp :bd close tab · click tabs or files with mouse
+  Panels     F2 Problems · F3 Routes · F4 DB · F5 Run · :out :problems :routes :db
+  Tree       j/k move · Enter/l open · h collapse · a new file · A dir · r rename · d delete
   Modes      i a I A o O insert · v V select · : command · / search · Esc back
   Move       h j k l · w b e · 0 ^ $ · gg G · % match bracket · Ctrl-d Ctrl-u
   Edit       x dd yy p P · dw cw ciw ci\" ci( · D C · J join · >> << · u Ctrl-r
   Insert     Tab expands a snippet or accepts a completion · Ctrl-n Ctrl-p pick
   Problems   ]d [d next/previous problem · K shows help for the word
-  Run        :run or F5 runs a script or starts the app · :stop · :out panel
   Files      :w :q :wq :q! :e file · Ctrl-s saves
-  Rebecca    :gen resource Post title:text · :routes · :check · :snip
-  Replace    :s/old/new/ · :%s/old/new/g";
+  Rebecca    :gen resource Post title:text · :routes · :check · :snip";
 
 pub fn run(path: Option<PathBuf>) -> ExitCode {
     if !io::stdout().is_terminal() {
         eprintln!("rebecca edit needs a terminal.");
         return ExitCode::FAILURE;
     }
-    let path = path.or_else(|| {
-        Path::new("app.rebecca")
-            .exists()
-            .then(|| PathBuf::from("app.rebecca"))
-    });
-    if let Some(p) = &path {
-        if p.extension().and_then(|e| e.to_str()) != Some("rebecca") && !p.exists() {
-            eprintln!(
-                "InvalidEnterpriseExtensionException: Rebecca files end in .rebecca (got '{}')",
-                p.display()
-            );
-            return ExitCode::FAILURE;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let (root, initial_file, show_tree) = match path {
+        Some(p) if p.is_dir() => (p, None, true),
+        Some(p) => {
+            if p.extension().and_then(|e| e.to_str()) != Some("rebecca") && !p.exists() {
+                eprintln!(
+                    "InvalidEnterpriseExtensionException: Rebecca files end in .rebecca (got '{}')",
+                    p.display()
+                );
+                return ExitCode::FAILURE;
+            }
+            let root = if p.is_absolute() {
+                p.parent().map(Path::to_path_buf).unwrap_or(cwd)
+            } else {
+                cwd
+            };
+            (root, Some(p), true)
         }
-    }
+        None => (cwd, None, true),
+    };
     let Some(_raw) = term::RawMode::enter() else {
         eprintln!("Couldn't switch the terminal to raw mode.");
         return ExitCode::FAILURE;
     };
-    let mut ed = Editor::open(path);
+    let mut ed = Editor::open_workspace(root, initial_file, show_tree);
     let mut input = term::Input::new();
     ed.refresh_diags();
     ed.draw();
@@ -2305,6 +3367,9 @@ pub fn run(path: Option<PathBuf>) -> ExitCode {
             || ed.diags_stale && ed.last_edit.elapsed() > Duration::from_millis(700)
         {
             ed.refresh_diags();
+            if ed.show_output && ed.bottom_tab == BottomTab::Problems {
+                ed.refresh_workspace_panels();
+            }
         }
         ed.poll_child();
         ed.draw();
@@ -2388,5 +3453,54 @@ mod tests {
         assert_eq!(e.diags[0].line, 1);
         e.jump_diag(true);
         assert_eq!(e.cy, 1);
+    }
+
+    #[test]
+    fn ide_tabs_tree_fuzzy_and_bottom_panels_work() {
+        let dir = std::env::temp_dir().join("rebecca_ide_tabs_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("app.rebecca");
+        let f2 = dir.join("second.rebecca");
+        std::fs::write(
+            &f1,
+            "#define CHILL\nget \"/\" { page(\"One\") { text(\"1\") } }\n",
+        )
+        .unwrap();
+        std::fs::write(&f2, "#define CHILL\n$y = 2\n").unwrap();
+
+        let mut e = Editor::open_workspace(dir.clone(), Some(f1.clone()), true);
+        assert!(e.show_tree);
+        assert_eq!(e.buffers.len(), 1);
+
+        // Open second file via fuzzy finder
+        e.handle(Key::Ctrl('p'));
+        assert_eq!(e.mode, Mode::Fuzzy);
+        keys(&mut e, "sec\n");
+        assert_eq!(e.mode, Mode::Normal);
+        assert_eq!(e.buffers.len(), 2);
+        assert_eq!(e.active_buf, 1);
+
+        // Switch tabs via gt / gT
+        keys(&mut e, "gt");
+        assert_eq!(e.active_buf, 0);
+        keys(&mut e, "gT");
+        assert_eq!(e.active_buf, 1);
+
+        // Toggle bottom panels via F3 (Routes) and F2 (Problems)
+        e.handle(Key::F(3));
+        assert!(e.show_output);
+        assert_eq!(e.bottom_tab, BottomTab::Routes);
+        assert_eq!(e.routes.len(), 1);
+
+        e.handle(Key::F(2));
+        assert_eq!(e.bottom_tab, BottomTab::Problems);
+
+        // Close active buffer
+        keys(&mut e, ":bd\n");
+        assert_eq!(e.buffers.len(), 1);
+        assert!(!e.quit);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

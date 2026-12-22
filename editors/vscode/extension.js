@@ -193,6 +193,79 @@ function activate(context) {
       { language: "rebecca" },
       provider,
       legend
+    ),
+    vscode.languages.registerHoverProvider(
+      { language: "rebecca" },
+      {
+        async provideHover(doc, position) {
+          const result = await client.sendRequest("textDocument/hover", {
+            textDocument: { uri: doc.uri.toString() },
+            position: { line: position.line, character: position.character },
+          });
+          if (!result || !result.contents || !result.contents.value) {
+            return null;
+          }
+          return new vscode.Hover(new vscode.MarkdownString(result.contents.value));
+        },
+      }
+    ),
+    vscode.languages.registerCompletionItemProvider(
+      { language: "rebecca" },
+      {
+        async provideCompletionItems(doc, position) {
+          const result = await client.sendRequest("textDocument/completion", {
+            textDocument: { uri: doc.uri.toString() },
+            position: { line: position.line, character: position.character },
+          });
+          if (!Array.isArray(result)) return [];
+          return result.map((item) => {
+            const ci = new vscode.CompletionItem(
+              item.label,
+              typeof item.kind === "number" ? item.kind - 1 : vscode.CompletionItemKind.Text
+            );
+            if (item.detail) ci.detail = item.detail;
+            return ci;
+          });
+        },
+      },
+      "$",
+      "."
+    ),
+    vscode.languages.registerDefinitionProvider(
+      { language: "rebecca" },
+      {
+        async provideDefinition(doc, position) {
+          const result = await client.sendRequest("textDocument/definition", {
+            textDocument: { uri: doc.uri.toString() },
+            position: { line: position.line, character: position.character },
+          });
+          if (!result || !result.uri || !result.range) return null;
+          const range = new vscode.Range(
+            new vscode.Position(result.range.start.line, result.range.start.character),
+            new vscode.Position(result.range.end.line, result.range.end.character)
+          );
+          return new vscode.Location(vscode.Uri.parse(result.uri), range);
+        },
+      }
+    ),
+    vscode.languages.registerDocumentFormattingEditProvider(
+      { language: "rebecca" },
+      {
+        async provideDocumentFormattingEdits(doc) {
+          const result = await client.sendRequest("textDocument/formatting", {
+            textDocument: { uri: doc.uri.toString() },
+            options: { tabSize: 2, insertSpaces: true },
+          });
+          if (!Array.isArray(result)) return [];
+          return result.map((e) => {
+            const range = new vscode.Range(
+              new vscode.Position(e.range.start.line, e.range.start.character),
+              new vscode.Position(e.range.end.line, e.range.end.character)
+            );
+            return vscode.TextEdit.replace(range, e.newText);
+          });
+        },
+      }
     )
   );
 }

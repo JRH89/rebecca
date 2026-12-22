@@ -4,18 +4,18 @@ version = 4
 
 [[package]]
 name = "rebecca-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rebecca-core",
 ]
 
 [[package]]
 name = "rebecca-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "rebecca-lsp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rebecca-core",
 ]

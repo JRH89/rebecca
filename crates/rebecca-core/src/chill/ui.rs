@@ -187,8 +187,13 @@ fn render_node(n: &Node, out: &mut String) {
         "th" => wrap("th", "", n, out),
         "td" => wrap("td", "", n, out),
         "form" => {
+            let enctype = if n.get("enctype") == "multipart" {
+                " enctype=\"multipart/form-data\""
+            } else {
+                ""
+            };
             out.push_str(&format!(
-                "<form method=\"post\" action=\"{}\" class=\"form\">",
+                "<form method=\"post\" action=\"{}\"{enctype} class=\"form\">",
                 safe_url(n.get("action"))
             ));
             out.push_str(&format!(
@@ -204,10 +209,31 @@ fn render_node(n: &Node, out: &mut String) {
             render(&n.children, out);
             out.push_str("</form>");
         }
+        "pagination" => {
+            out.push_str("<nav class=\"row\" aria-label=\"Pagination\">");
+            if !n.get("prev").is_empty() {
+                out.push_str(&format!(
+                    "<a class=\"btn ghost\" href=\"{}\">&larr; Previous</a>",
+                    safe_url(n.get("prev"))
+                ));
+            }
+            out.push_str(&format!(
+                "<span class=\"muted\">Page {} of {}</span>",
+                escape(n.get("page")),
+                escape(n.get("total_pages"))
+            ));
+            if !n.get("next").is_empty() {
+                out.push_str(&format!(
+                    "<a class=\"btn ghost\" href=\"{}\">Next &rarr;</a>",
+                    safe_url(n.get("next"))
+                ));
+            }
+            out.push_str("</nav>");
+        }
         "field" => {
             let name = escape(n.get("name"));
             let ty = match n.get("type") {
-                "email" | "password" | "number" | "date" | "url" | "search" | "tel" => {
+                "email" | "password" | "number" | "date" | "url" | "search" | "tel" | "file" => {
                     n.get("type")
                 }
                 _ => "text",

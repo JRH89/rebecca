@@ -55,6 +55,15 @@ pub enum Response {
     NotFound,
 }
 
+/// A file uploaded via `multipart/form-data`.
+#[derive(Debug, Clone)]
+pub struct UploadedFile {
+    pub field: String,
+    pub filename: String,
+    pub content_type: String,
+    pub data: Vec<u8>,
+}
+
 /// Everything a route handler can see about the current request.
 #[derive(Default)]
 pub struct WebCtx {
@@ -63,6 +72,8 @@ pub struct WebCtx {
     pub params: Vec<(String, String)>,
     pub form: Vec<(String, String)>,
     pub query: Vec<(String, String)>,
+    pub files: Vec<UploadedFile>,
+    pub upload_dir: Option<std::path::PathBuf>,
     pub user: Option<Row>,
     pub csrf: String,
     pub flash_in: Option<String>,
@@ -154,6 +165,7 @@ pub const UI_BUILTINS: &[&str] = &[
     "checkbox",
     "select",
     "submit",
+    "pagination",
 ];
 
 pub const BUILTINS: &[&str] = &[
@@ -223,6 +235,7 @@ pub const BUILTINS: &[&str] = &[
     "status",
     "not_found",
     "params",
+    "save_upload",
     "IO_PrintLineEx",
     "str_len",
     "arrayLength",
@@ -401,9 +414,26 @@ impl<'o> Interp<'o> {
                 )
             };
             let (form, query, params) = (pairs(&web.form), pairs(&web.query), pairs(&web.params));
+            let files = Value::record(
+                web.files
+                    .iter()
+                    .map(|f| {
+                        (
+                            f.field.clone(),
+                            Value::record(vec![
+                                ("name".into(), Value::str(&f.filename)),
+                                ("content_type".into(), Value::str(&f.content_type)),
+                                ("size".into(), Value::Num(f.data.len() as f64)),
+                                ("_field".into(), Value::str(&f.field)),
+                            ]),
+                        )
+                    })
+                    .collect(),
+            );
             self.set_var("form", form);
             self.set_var("query", query);
             self.set_var("params", params);
+            self.set_var("files", files);
         }
         let result = self.exec_block(&route.body);
         match result {
@@ -1465,6 +1495,80 @@ impl<'o> Interp<'o> {
                 let id = self.id_of(&arg(0), span)?;
                 Value::Bool(self.db.delete(model, id))
             }
+            "paginate" => {
+                let page = arg(0).as_num().unwrap_or(1.0).max(1.0) as usize;
+                let per_page = arg(1).as_num().unwrap_or(10.0).clamp(1.0, 200.0) as usize;
+                let mut rows = self.db.all(model);
+                rows.reverse();
+                let total = rows.len();
+                let total_pages = total.div_ceil(per_page).max(1);
+                let page = page.min(total_pages);
+                let start = (page - 1) * per_page;
+                let slice: Vec<Row> = rows.into_iter().skip(start).take(per_page).collect();
+                Value::record(vec![
+                    ("items".into(), self.rows_value(model, slice)),
+                    ("page".into(), Value::Num(page as f64)),
+                    ("per_page".into(), Value::Num(per_page as f64)),
+                    ("total".into(), Value::Num(total as f64)),
+                    ("total_pages".into(), Value::Num(total_pages as f64)),
+                    ("has_prev".into(), Value::Bool(page > 1)),
+                    ("has_next".into(), Value::Bool(page < total_pages)),
+                    (
+                        "prev_page".into(),
+                        if page > 1 {
+                            Value::Num((page - 1) as f64)
+                        } else {
+                            Value::Null
+                        },
+                    ),
+                    (
+                        "next_page".into(),
+                        if page < total_pages {
+                            Value::Num((page + 1) as f64)
+                        } else {
+                            Value::Null
+                        },
+                    ),
+                ])
+            }
+            "search" => {
+                let field = arg(0).display();
+                let needle = arg(1).display().to_lowercase();
+                let rows: Vec<Row> = self
+                    .db
+                    .all(model)
+                    .into_iter()
+                    .filter(|r| match row_get(r, &field) {
+                        Some(Data::Str(s)) => s.to_lowercase().contains(&needle),
+                        Some(Data::Num(n)) => format_num(*n).to_lowercase().contains(&needle),
+                        _ => false,
+                    })
+                    .collect();
+                self.rows_value(model, rows)
+            }
+            "order_by" => {
+                let field = arg(0).display();
+                let desc = arg(1).display().eq_ignore_ascii_case("desc");
+                let mut rows = self.db.all(model);
+                rows.sort_by(|a, b| {
+                    let ord = match (row_get(a, &field), row_get(b, &field)) {
+                        (Some(Data::Num(x)), Some(Data::Num(y))) => {
+                            x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal)
+                        }
+                        (Some(Data::Str(x)), Some(Data::Str(y))) => {
+                            x.to_lowercase().cmp(&y.to_lowercase())
+                        }
+                        (Some(Data::Bool(x)), Some(Data::Bool(y))) => x.cmp(y),
+                        _ => std::cmp::Ordering::Equal,
+                    };
+                    if desc {
+                        ord.reverse()
+                    } else {
+                        ord
+                    }
+                });
+                self.rows_value(model, rows)
+            }
             "fields" => Value::list(
                 self.models[model]
                     .fields
@@ -1475,7 +1579,7 @@ impl<'o> Interp<'o> {
             _ => {
                 let opts = [
                     "all", "latest", "count", "first", "last", "find", "find_by", "where",
-                    "create", "update", "delete", "fields",
+                    "paginate", "search", "order_by", "create", "update", "delete", "fields",
                 ];
                 let hint = closest(method, opts).map(|c| format!("Did you mean `{model}.{c}()`?"));
                 return Err(self.err(
@@ -2076,6 +2180,57 @@ impl<'o> Interp<'o> {
                 self.web.as_mut().unwrap().flash_out = Some(s(0));
                 Value::Null
             }
+            "save_upload" => {
+                self.need_web(name, span)?;
+                let field_key = match a(0) {
+                    Value::Record(r) => r
+                        .borrow()
+                        .get("_field")
+                        .map(Value::display)
+                        .unwrap_or_default(),
+                    other => other.display(),
+                };
+                let web = self.web.as_ref().unwrap();
+                let Some(upload) = web.files.iter().find(|f| f.field == field_key) else {
+                    return Ok(Value::Null);
+                };
+                let raw_name = if args.len() > 1 && !s(1).trim().is_empty() {
+                    s(1)
+                } else {
+                    upload.filename.clone()
+                };
+                // Sanitize filename to prevent path traversal
+                let safe_name: String = raw_name
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let safe_name = safe_name.trim_start_matches('.');
+                let safe_name = if safe_name.is_empty() {
+                    "upload.bin".to_string()
+                } else {
+                    safe_name.to_string()
+                };
+                let Some(dir) = &web.upload_dir else {
+                    return Err(self.err(
+                        span,
+                        "Uploads require a project directory on disk.",
+                        None,
+                    ));
+                };
+                std::fs::create_dir_all(dir).map_err(|e| {
+                    self.err(span, format!("Couldn't create uploads folder: {e}"), None)
+                })?;
+                let target = dir.join(&safe_name);
+                std::fs::write(&target, &upload.data)
+                    .map_err(|e| self.err(span, format!("Couldn't save upload: {e}"), None))?;
+                Value::str(format!("/public/uploads/{safe_name}"))
+            }
             "status" => {
                 self.need_web(name, span)?;
                 self.web.as_mut().unwrap().status = n(0, self)? as u16;
@@ -2213,6 +2368,24 @@ impl<'o> Interp<'o> {
                 }
                 table
             }
+            "pagination" => {
+                let base = if args.len() > 1 { s(1) } else { String::new() };
+                let sep = if base.contains('?') { "&" } else { "?" };
+                let page_val = args.first().cloned().unwrap_or(Value::Null);
+                let page = page_val.get("page").as_num().unwrap_or(1.0) as usize;
+                let total_pages =
+                    page_val.get("total_pages").as_num().unwrap_or(1.0).max(1.0) as usize;
+                let mut node = Node::new("pagination")
+                    .attr("page", page.to_string())
+                    .attr("total_pages", total_pages.to_string());
+                if page > 1 {
+                    node = node.attr("prev", format!("{base}{sep}page={}", page - 1));
+                }
+                if page < total_pages {
+                    node = node.attr("next", format!("{base}{sep}page={}", page + 1));
+                }
+                node
+            }
             "form" => {
                 if let Some(Value::Model(m)) = args.first() {
                     let m = m.to_string();
@@ -2235,9 +2408,18 @@ impl<'o> Interp<'o> {
                 } else {
                     s(0)
                 };
-                Node::new("form")
+                let mut node = Node::new("form")
                     .attr("action", action)
-                    .attr("csrf", self.csrf())
+                    .attr("csrf", self.csrf());
+                for extra in args.iter().skip(1) {
+                    let opt = extra.display().to_lowercase();
+                    match opt.as_str() {
+                        "put" | "patch" | "delete" => node = node.attr("method", opt),
+                        "multipart" => node = node.attr("enctype", "multipart"),
+                        _ => {}
+                    }
+                }
+                node
             }
             _ => return Err(self.err(span, format!("`{name}` isn't an element."), None)),
         };

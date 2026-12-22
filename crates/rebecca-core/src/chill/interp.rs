@@ -166,6 +166,7 @@ pub const UI_BUILTINS: &[&str] = &[
     "select",
     "submit",
     "pagination",
+    "progress",
 ];
 
 pub const BUILTINS: &[&str] = &[
@@ -2274,9 +2275,28 @@ impl<'o> Interp<'o> {
                 Node::new(static_name(name))
             }
             "badge" | "alert" => Node::text(static_name(name), s(0)).attr("tone", s(1)),
-            "section" => Node::new("section").attr("title", s(0)),
+            "section" => {
+                let mut node = Node::new("section").attr("title", s(0));
+                if args.len() > 1 && !s(1).is_empty() {
+                    node = node.attr("id", s(1));
+                }
+                node
+            }
             "hero" => Node::text("hero", s(0)).attr("subtitle", s(1)),
             "stat" => Node::text("stat", s(0)).attr("value", s(1)),
+            "progress" => {
+                let val = args.first().and_then(Value::as_num).unwrap_or(0.0);
+                let max = args
+                    .get(1)
+                    .and_then(Value::as_num)
+                    .unwrap_or(100.0)
+                    .max(1.0);
+                let pct = ((val / max) * 100.0).clamp(0.0, 100.0);
+                Node::text("progress", s(2))
+                    .attr("value", format!("{pct:.1}"))
+                    .attr("raw", format_num(val))
+                    .attr("max", format_num(max))
+            }
             "link" => {
                 Node::text("link", s(0)).attr("href", if args.len() > 1 { s(1) } else { s(0) })
             }

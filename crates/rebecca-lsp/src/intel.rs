@@ -25,6 +25,7 @@ const CHILL_DOCS: &[(&str, &str)] = &[
     ("field", "`field(\"name\", \"Label\", \"text\"|\"email\"|\"password\"|\"number\"|\"file\", $value)` — form input."),
     ("table", "`table($records, [\"col\", ...])` — auto-formatted data table."),
     ("pagination", "`pagination($page_obj, \"/posts\")` — Previous / Page X of Y / Next controls."),
+    ("progress", "`progress($value, $max, \"Label\")` — responsive progress bar toward a goal."),
     ("badge", "`badge(\"Text\", \"success\"|\"danger\"|\"warning\")` — status pill."),
     ("alert", "`alert(\"Text\", \"success\"|\"danger\"|\"warning\")` — callout banner."),
     ("app", "`app({ name: \"App\", color: \"purple\" })` — configure app title and accent theme."),

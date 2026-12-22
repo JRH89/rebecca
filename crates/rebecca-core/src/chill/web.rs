@@ -549,6 +549,28 @@ impl App {
         if let Some(rest) = req.path.strip_prefix("/public/") {
             return self.static_file(rest);
         }
+        if req.path == "/favicon.ico" || req.path == "/favicon.svg" {
+            let custom = req.path.trim_start_matches('/');
+            if self.dir.join("public").join(custom).is_file() {
+                return self.static_file(custom);
+            }
+            let accent = self
+                .interp(&mut Vec::new())
+                .map(|(it, _)| {
+                    if it.config.accent.is_empty() {
+                        "#7c3aed".to_string()
+                    } else {
+                        it.config.accent
+                    }
+                })
+                .unwrap_or_else(|_| "#7c3aed".to_string());
+            return HttpResponse {
+                status: 200,
+                content_type: "image/svg+xml",
+                headers: vec![("Cache-Control".into(), "public, max-age=86400".into())],
+                body: super::ui::favicon_svg(&accent).into_bytes(),
+            };
+        }
         let (tok, session, is_new) = self.session(req);
         let mut resp = self.dispatch(req, &tok, &session);
         let secure = req.header("x-forwarded-proto") == Some("https")
@@ -1500,6 +1522,12 @@ get "/boom" { $x = 1 / 0 }
         );
         assert_eq!(a.req("GET", "/nope", "").status, 404);
         assert_eq!(a.req("GET", "/public/../app.rebecca", "").status, 404);
+        let fav = a.req("GET", "/favicon.ico", "");
+        assert_eq!(fav.status, 200);
+        assert_eq!(fav.content_type, "image/svg+xml");
+        assert!(String::from_utf8(fav.body).unwrap().contains("<svg"));
+        let fav_svg = a.req("GET", "/favicon.svg", "");
+        assert_eq!(fav_svg.status, 200);
         let mut fresh = Browser {
             app: &app,
             cookie: None,

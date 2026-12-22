@@ -80,7 +80,7 @@
 
   Elements: page heading subheading text muted small strong code quote
             card grid row stack box list item badge alert empty stat
-            avatar link button image table divider spacer section hero
+            avatar link button image table divider spacer section hero progress
   Forms:    form field textarea checkbox select submit
 
   Everything is escaped and styled for you. Pick a color with

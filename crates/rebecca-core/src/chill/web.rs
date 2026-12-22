@@ -1273,8 +1273,44 @@ fn write_response(stream: &mut TcpStream, resp: &HttpResponse, head_only: bool) 
     let _ = stream.flush();
 }
 
+/// Bind `host:start_port`. When `auto_find` is true, step forward up to 100 ports if busy.
+pub fn bind_available(
+    host: &str,
+    start_port: u16,
+    auto_find: bool,
+) -> std::io::Result<(TcpListener, u16)> {
+    let limit = if auto_find {
+        start_port.saturating_add(100)
+    } else {
+        start_port
+    };
+    let mut last_err = None;
+    for port in start_port..=limit {
+        match TcpListener::bind((host, port)) {
+            Ok(listener) => {
+                let actual = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+                return Ok((listener, actual));
+            }
+            Err(e) if auto_find && e.kind() == std::io::ErrorKind::AddrInUse => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!("no open port found in {start_port}..={limit}"),
+        )
+    }))
+}
+
 pub fn serve(app: Arc<App>, addr: &str) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
+    serve_listener(app, listener)
+}
+
+pub fn serve_listener(app: Arc<App>, listener: TcpListener) -> std::io::Result<()> {
     let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
@@ -1548,6 +1584,17 @@ get "/boom" { $x = 1 / 0 }
         assert_eq!(match_path("/posts/:id", "/posts/"), None);
         assert_eq!(match_path("/", "/"), Some(vec![]));
         assert_eq!(url_decode("a%20b+c%2"), "a b c%2");
+    }
+
+    #[test]
+    fn bind_available_skips_busy_port() {
+        let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let busy_port = held.local_addr().unwrap().port();
+        let (listener, chosen) = bind_available("127.0.0.1", busy_port, true).unwrap();
+        assert_ne!(chosen, busy_port);
+        assert!(chosen > busy_port && chosen <= busy_port.saturating_add(100));
+        drop(listener);
+        assert!(bind_available("127.0.0.1", busy_port, false).is_err());
     }
 
     #[test]

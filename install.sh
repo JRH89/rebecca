@@ -8,9 +8,9 @@ cargo install --path "$REPO_ROOT/crates/rebecca-cli" --force
 cargo install --path "$REPO_ROOT/crates/rebecca-lsp" --force
 
 if [ -d "$HOME/.vscode" ] || command -v code >/dev/null 2>&1; then
-    EXT_DIR="$HOME/.vscode/extensions/rebecca-lang.rebecca-lang-0.1.0"
+    EXT_DIR="$HOME/.vscode/extensions/rebecca-lang.rebecca-lang-0.2.0"
     mkdir -p "$HOME/.vscode/extensions"
-    rm -rf "$EXT_DIR"
+    rm -rf "$HOME/.vscode/extensions/rebecca-lang.rebecca-lang-"*
     ln -s "$REPO_ROOT/editors/vscode" "$EXT_DIR"
     echo "Linked VS Code extension to $EXT_DIR"
 fi

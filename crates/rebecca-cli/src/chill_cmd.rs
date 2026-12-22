@@ -9,7 +9,9 @@ use rebecca_core::chill::ast::Stmt;
 use rebecca_core::chill::db::Db;
 use rebecca_core::chill::interp::Interp;
 use rebecca_core::chill::parser::parse;
-use rebecca_core::chill::web::{format_diagnostic, format_runtime, serve, App, Source};
+use rebecca_core::chill::web::{
+    bind_available, format_diagnostic, format_runtime, serve_listener, App, Source,
+};
 
 use crate::scaffold;
 
@@ -63,20 +65,24 @@ pub fn dispatch(cmd: &str, rest: &[String]) -> Option<ExitCode> {
         "generate" | "g" => generate(rest),
         "serve" | "s" | "server" => {
             let mut port = 3000u16;
+            let mut explicit_port = false;
             let mut dev = true;
             let mut target = PathBuf::from(".");
             let mut it = rest.iter();
             while let Some(a) = it.next() {
                 match a.as_str() {
                     "--port" | "-p" => match it.next().and_then(|p| p.parse().ok()) {
-                        Some(p) => port = p,
+                        Some(p) => {
+                            port = p;
+                            explicit_port = true;
+                        }
                         None => return Some(fail("--port needs a number, like --port 8080")),
                     },
                     "--prod" | "--production" => dev = false,
                     other => target = PathBuf::from(other),
                 }
             }
-            start(&target, port, dev)
+            start(&target, port, explicit_port, dev)
         }
         "routes" => {
             let target = rest
@@ -156,7 +162,7 @@ fn generate(rest: &[String]) -> ExitCode {
     }
 }
 
-fn start(target: &Path, port: u16, dev: bool) -> ExitCode {
+fn start(target: &Path, port: u16, explicit_port: bool, dev: bool) -> ExitCode {
     let app = match App::open(target, dev) {
         Ok(app) => Arc::new(app),
         Err(e) => {
@@ -164,8 +170,30 @@ fn start(target: &Path, port: u16, dev: bool) -> ExitCode {
             return fail("The app didn't start. Fix the problem above and try again.");
         }
     };
-    let addr = format!("127.0.0.1:{port}");
-    let bind = std::env::var("REBECCA_BIND").unwrap_or(addr.clone());
+    let custom_bind = std::env::var("REBECCA_BIND").ok();
+    let (listener, actual_addr, actual_port) = if let Some(bind) = custom_bind {
+        match std::net::TcpListener::bind(&bind) {
+            Ok(l) => {
+                let p = l.local_addr().map(|a| a.port()).unwrap_or(port);
+                (l, bind, p)
+            }
+            Err(e) => {
+                return fail(format!(
+                    "Couldn't listen on {bind}: {e}. Is something else using port {port}?"
+                ));
+            }
+        }
+    } else {
+        match bind_available("127.0.0.1", port, !explicit_port) {
+            Ok((l, actual_port)) => (l, format!("127.0.0.1:{actual_port}"), actual_port),
+            Err(e) => {
+                return fail(format!(
+                    "Couldn't listen on 127.0.0.1:{port}: {e}. Try --port {}.",
+                    port.saturating_add(1)
+                ));
+            }
+        }
+    };
     eprintln!(
         "\n  {}  {}",
         paint("35;1", "Rebecca"),
@@ -178,10 +206,19 @@ fn start(target: &Path, port: u16, dev: bool) -> ExitCode {
             }
         )
     );
+    if actual_port != port {
+        eprintln!(
+            "  {}",
+            paint(
+                "33",
+                &format!("Port {port} is busy, using {actual_port} instead.")
+            )
+        );
+    }
     eprintln!(
         "  {}  {}\n",
         paint("1", "→"),
-        paint("36;4", &format!("http://{addr}"))
+        paint("36;4", &format!("http://{actual_addr}"))
     );
     if dev {
         eprintln!(
@@ -189,11 +226,9 @@ fn start(target: &Path, port: u16, dev: bool) -> ExitCode {
             paint("2", "Edits reload on the next request. Ctrl+C to stop.")
         );
     }
-    match serve(app, &bind) {
+    match serve_listener(app, listener) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => fail(format!(
-            "Couldn't listen on {bind}: {e}. Is something else using port {port}? Try --port 3001."
-        )),
+        Err(e) => fail(format!("Server stopped with error: {e}")),
     }
 }
 
@@ -216,7 +251,7 @@ pub fn run_file(cmd: &str, path: &Path, source: &str) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if parsed.program.iter().any(|s| matches!(s, Stmt::Route(_))) {
-        return start(path, 3000, true);
+        return start(path, 3000, false, true);
     }
     let mut out = io::stdout();
     let mut it = Interp::new(&mut out, Arc::new(Db::memory()));

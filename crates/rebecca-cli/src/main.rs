@@ -10,7 +10,7 @@ mod chill_cmd;
 mod editor;
 mod scaffold;
 
-use rebecca_core::{evaluate, parse};
+use rebecca_core::{evaluate, parse_with_includes};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -128,7 +128,8 @@ fn main() -> ExitCode {
 
     run_compile_ceremony(fast_flag, ci_forgive);
 
-    let outcome = parse(&source);
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let outcome = parse_with_includes(&source, base_dir);
     if !outcome.errors.is_empty() {
         eprintln!(
             "\nCompilation failed with {} enterprise violation(s):\n",

@@ -138,17 +138,75 @@ pub fn new_app(name: &str) -> Result<Vec<String>, String> {
     write_new(
         &root.join("app.rebecca"),
         &format!(
-            r#"#define CHILL
+            r##"#define CHILL
 
 app({{ name: "{title}", color: "purple" }})
+nav("Home", "/")
+nav("About", "/about")
+
+model Counter {{
+  count: number
+  clicks: number
+}}
+
+fn load_counter() {{
+  $c = Counter.first()
+  unless $c {{
+    return {{ count: 0, clicks: 0 }}
+  }}
+  return $c
+}}
+
+fn mood($count) {{
+  if $count < 0 {{ return "Negative vibes" }}
+  if $count == 0 {{ return "Ready to click" }}
+  if $count < 10 {{ return "Warming up" }}
+  if $count < 25 {{ return "Getting spicy" }}
+  if $count < 50 {{ return "On fire" }}
+  return "Certified Rebecca Enjoyer"
+}}
 
 get "/" {{
+  $counter = load_counter()
+  $count = $counter.count
+  $clicks = $counter.clicks
+  $goal = 25
+  $bar = $count > 0 ? ($count % $goal == 0 ? $goal : $count % $goal) : 0
+  $tone = $count < 0 ? "danger" : ($count >= 10 ? "success" : "")
+
   page("Home") {{
-    hero("{title}", "Built with Rebecca. No CSS, no JavaScript, no suffering.") {{
+    hero("{title}", "Full-stack Rebecca: persistent database, CSRF-protected forms, mobile-responsive layout, and zero JavaScript.") {{
       row {{
-        button("Get started", "/about")
+        badge("Zero JS · Persistent DB", "success")
+        button("About", "/about", "ghost")
       }}
     }}
+
+    card {{
+      row {{
+        subheading("Persistent Counter")
+        badge(mood($count), $tone)
+      }}
+      progress($bar, $goal, "Progress to next milestone")
+      row {{
+        form("/count?by=-5") {{ submit("−5", "ghost") }}
+        form("/count?by=-1") {{ submit("−1", "ghost") }}
+        form("/count?by=reset") {{ submit("Reset", "ghost") }}
+        form("/count?by=1") {{ submit("+1") }}
+        form("/count?by=5") {{ submit("+5") }}
+      }}
+      small("Refresh the page or restart the server — every click is persisted to db/app.log.")
+    }}
+
+    grid {{
+      stat("Current count", str($count))
+      stat("Total clicks", str($clicks))
+      stat("Current time", date(now(), "%H:%M"))
+      stat("Stack", "Zero JS")
+    }}
+
+    spacer()
+
     grid {{
       card {{
         subheading("Add a resource")
@@ -159,21 +217,48 @@ get "/" {{
         muted("Run: rebecca generate auth")
       }}
       card {{
-        subheading("Edit this page")
-        muted("It lives in app.rebecca. Save and refresh.")
+        subheading("Open the TUI IDE")
+        muted("Run: rebecca edit — file tree, tabs, fuzzy finder, routes & DB panel.")
       }}
     }}
   }}
 }}
 
+post "/count" {{
+  $existing = Counter.first()
+  $cur = $existing ? $existing.count : 0
+  $clicks = $existing ? $existing.clicks + 1 : 1
+  $by = $query.by
+
+  if $by == "reset" {{
+    $next = 0
+  }} else {{
+    $delta = num($by)
+    $next = $delta != null ? $cur + $delta : $cur + 1
+  }}
+
+  if $existing {{
+    Counter.update($existing.id, {{ count: $next, clicks: $clicks }})
+  }} else {{
+    Counter.create({{ count: $next, clicks: $clicks }})
+  }}
+
+  redirect("/")
+}}
+
 get "/about" {{
   page("About") {{
-    heading("About")
-    text("Rebecca apps are just .rebecca files. Routes, pages, forms and data, all in one language.")
-    link("Back home", "/")
+    heading("About {title}")
+    text("Rebecca apps are just .rebecca files. Routes, pages, forms, uploads, auth and data — all in one zero-dependency language.")
+    card {{
+      subheading("Why no JavaScript?")
+      muted("Every button on the home page submits a CSRF-protected POST to the server, persists to db/app.log, and redirects back in ~1ms. It works on every phone and browser.")
+    }}
+    spacer()
+    button("Back home", "/")
   }}
 }}
-"#
+"##
         ),
         &mut made,
     )?;
@@ -491,8 +576,7 @@ mod tests {
         for auth in [false, true] {
             let dir = temp();
             let app = dir.join("blog");
-            std::env::set_current_dir(&dir).unwrap();
-            new_app("blog").unwrap();
+            new_app(app.to_str().unwrap()).unwrap();
             if auth {
                 generate_auth(&app).unwrap();
             }
@@ -524,6 +608,80 @@ mod tests {
                 .contains("nav(\"Posts\", \"/posts\")"));
             fs::remove_dir_all(dir).ok();
         }
+    }
+
+    #[test]
+    fn starter_app_counter_renders_updates_and_serves_favicon() {
+        use rebecca_core::chill::web::{App, Request};
+        let dir = temp();
+        let app_dir = dir.join("counterdemo");
+        new_app(app_dir.to_str().unwrap()).unwrap();
+
+        let app = App::open(&app_dir, true).expect("starter app opens cleanly");
+        let get_home = |cookie: &Option<String>| {
+            let headers = cookie
+                .as_ref()
+                .map(|c| vec![("Cookie".into(), format!("rb_session={c}"))])
+                .unwrap_or_default();
+            app.handle(&Request {
+                method: "GET".into(),
+                path: "/".into(),
+                query: vec![],
+                headers,
+                body: vec![],
+            })
+        };
+
+        let r0 = get_home(&None);
+        assert_eq!(r0.status, 200);
+        let cookie = r0
+            .headers
+            .iter()
+            .find(|(k, _)| k == "Set-Cookie")
+            .map(|(_, v)| {
+                v.trim_start_matches("rb_session=")
+                    .split(';')
+                    .next()
+                    .unwrap()
+                    .to_string()
+            });
+        let html0 = String::from_utf8(r0.body).unwrap();
+        assert!(html0.contains("Persistent Counter"), "{html0}");
+        assert!(html0.contains("rel=\"icon\""), "{html0}");
+        assert!(html0.contains("Ready to click"), "{html0}");
+        assert!(html0.contains("role=\"progressbar\""), "{html0}");
+        let at = html0.find("name=\"_csrf\" value=\"").unwrap() + 20;
+        let csrf = &html0[at..at + 64];
+
+        // POST /count?by=5 -> count becomes 5, clicks becomes 1
+        let r1 = app.handle(&Request {
+            method: "POST".into(),
+            path: "/count".into(),
+            query: vec![("by".into(), "5".into())],
+            headers: vec![(
+                "Cookie".into(),
+                format!("rb_session={}", cookie.as_deref().unwrap()),
+            )],
+            body: format!("_csrf={csrf}").into_bytes(),
+        });
+        assert_eq!(r1.status, 303);
+
+        let html1 = String::from_utf8(get_home(&cookie).body).unwrap();
+        assert!(html1.contains(">5</span>"), "{html1}");
+        assert!(html1.contains("Warming up"), "{html1}");
+
+        // Favicon returns 200 SVG
+        let fav = app.handle(&Request {
+            method: "GET".into(),
+            path: "/favicon.ico".into(),
+            query: vec![],
+            headers: vec![],
+            body: vec![],
+        });
+        assert_eq!(fav.status, 200);
+        assert_eq!(fav.content_type, "image/svg+xml");
+
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]

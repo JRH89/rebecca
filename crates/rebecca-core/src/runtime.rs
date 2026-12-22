@@ -1,16 +1,19 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::Write;
 
-use crate::ast::{BinOp, Expr, Program, Stmt, UnaryOp};
+use crate::ast::{BinOp, Expr, MethodDef, Program, Stmt, UnaryOp};
 
 const MAX_LOOP_ITERATIONS: usize = 100_000;
+const MAX_CALL_DEPTH: usize = 512;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Number(f64),
     String(String),
     Bool(bool),
+    Array(Vec<Value>),
+    Object(BTreeMap<String, Value>),
     Pointer(Option<usize>),
     Null,
     Undefined,
@@ -23,9 +26,9 @@ impl Value {
             Value::Number(_) => "number",
             Value::String(_) => "string",
             Value::Bool(_) => "boolean",
+            // Classic JavaScript wart: typeof [] === "object" and typeof null === "object"
+            Value::Array(_) | Value::Object(_) | Value::Null => "object",
             Value::Pointer(_) => "pointer",
-            // Classic JavaScript wart
-            Value::Null => "object",
             Value::Undefined => "undefined",
             Value::Nil => "nil",
         }
@@ -36,6 +39,8 @@ impl Value {
             Value::Bool(b) => *b,
             Value::Number(n) => *n != 0.0 && !n.is_nan(),
             Value::String(s) => !s.is_empty() && s != "0", // PHP falsy "0"!
+            Value::Array(items) => !items.is_empty(),      // PHP falsy empty array!
+            Value::Object(_) => true,
             Value::Pointer(p) => p.is_some(),
             Value::Null | Value::Undefined | Value::Nil => false,
         }
@@ -47,7 +52,16 @@ impl Value {
             Value::Bool(true) => 1.0,
             Value::Bool(false) => 0.0,
             Value::Null | Value::Nil => 0.0,
-            Value::Undefined => f64::NAN,
+            Value::Undefined | Value::Object(_) => f64::NAN,
+            Value::Array(items) => {
+                if items.is_empty() {
+                    0.0
+                } else if items.len() == 1 {
+                    items[0].to_number()
+                } else {
+                    f64::NAN
+                }
+            }
             Value::Pointer(Some(addr)) => *addr as f64,
             Value::Pointer(None) => 0.0,
             Value::String(s) => {
@@ -74,6 +88,12 @@ impl Value {
             }
             Value::String(s) => s.clone(),
             Value::Bool(b) => b.to_string(),
+            Value::Array(items) => items
+                .iter()
+                .map(Value::to_display_string)
+                .collect::<Vec<_>>()
+                .join(","),
+            Value::Object(_) => "[object Object]".to_string(),
             Value::Pointer(Some(addr)) => format!("0x{:08x}", (addr + 1) * 0x1000),
             Value::Pointer(None) => "0x00000000".to_string(),
             Value::Null => "null".to_string(),
@@ -82,11 +102,52 @@ impl Value {
         }
     }
 
+    pub fn to_json_string(&self) -> String {
+        match self {
+            Value::Number(n) if n.is_nan() || n.is_infinite() => "null".to_string(),
+            Value::Number(_) => self.to_display_string(),
+            Value::String(s) => format!(
+                "\"{}\"",
+                s.replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('\n', "\\n")
+            ),
+            Value::Bool(b) => b.to_string(),
+            Value::Array(items) => format!(
+                "[{}]",
+                items
+                    .iter()
+                    .map(Value::to_json_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            Value::Object(map) => format!(
+                "{{{}}}",
+                map.iter()
+                    .map(|(k, v)| format!("\"{}\":{}", k.replace('"', "\\\""), v.to_json_string()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            Value::Pointer(Some(addr)) => format!("\"0x{:08x}\"", (addr + 1) * 0x1000),
+            Value::Pointer(None) | Value::Null | Value::Undefined | Value::Nil => {
+                "null".to_string()
+            }
+        }
+    }
+
     pub fn strict_eq(&self, other: &Value) -> bool {
         match (self, other) {
             (Value::Number(a), Value::Number(b)) => a == b, // NaN === NaN is false
             (Value::String(a), Value::String(b)) => a == b,
             (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Array(a), Value::Array(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.strict_eq(y))
+            }
+            (Value::Object(a), Value::Object(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .all(|(k, v)| b.get(k).is_some_and(|ov| v.strict_eq(ov)))
+            }
             (Value::Pointer(a), Value::Pointer(b)) => a == b,
             (Value::Null, Value::Null)
             | (Value::Undefined, Value::Undefined)
@@ -106,7 +167,7 @@ impl Value {
                 Value::Null | Value::Undefined | Value::Nil,
                 Value::Null | Value::Undefined | Value::Nil,
             ) => true,
-            // PHP/JS: "0" == false, "" == false, 0 == false, "0" == 0
+            // PHP/JS: "0" == false, "" == false, 0 == false, [] == false, "0" == 0
             (Value::Bool(b), other) | (other, Value::Bool(b)) => {
                 if matches!(other, Value::Number(n) if n.is_nan()) {
                     false
@@ -135,55 +196,170 @@ impl fmt::Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
+enum Flow {
+    Normal,
+    Return(Value),
+    Thrown(RuntimeError),
+}
+
 pub fn evaluate<W: Write>(program: &Program, out: &mut W) -> Result<(), RuntimeError> {
+    let methods: HashMap<String, MethodDef> = program
+        .methods
+        .iter()
+        .map(|m| (m.name.clone(), m.clone()))
+        .collect();
     let mut env = Evaluator {
-        vars: HashMap::new(),
+        scopes: vec![HashMap::new()],
+        methods,
         heap: Vec::new(),
+        depth: 0,
         out,
     };
-    env.exec_block(&program.body)
+    match env.exec_block(&program.body) {
+        Flow::Normal | Flow::Return(_) => Ok(()),
+        Flow::Thrown(err) => Err(err),
+    }
 }
 
 struct Evaluator<'a, W: Write> {
-    vars: HashMap<String, Value>,
+    scopes: Vec<HashMap<String, Value>>,
+    methods: HashMap<String, MethodDef>,
     heap: Vec<Option<Value>>,
+    depth: usize,
     out: &'a mut W,
 }
 
 impl<'a, W: Write> Evaluator<'a, W> {
-    fn exec_block(&mut self, stmts: &[Stmt]) -> Result<(), RuntimeError> {
-        for stmt in stmts {
-            self.exec_stmt(stmt)?;
-        }
-        Ok(())
+    fn current_scope_mut(&mut self) -> &mut HashMap<String, Value> {
+        self.scopes.last_mut().expect("at least one scope")
     }
 
-    fn exec_stmt(&mut self, stmt: &Stmt) -> Result<(), RuntimeError> {
+    fn get_var(&self, name: &str) -> Value {
+        self.scopes
+            .last()
+            .and_then(|s| s.get(name))
+            .cloned()
+            .unwrap_or(Value::Undefined)
+    }
+
+    fn set_var(&mut self, name: String, value: Value) {
+        self.current_scope_mut().insert(name, value);
+    }
+
+    fn exec_block(&mut self, stmts: &[Stmt]) -> Flow {
+        for stmt in stmts {
+            match self.exec_stmt(stmt) {
+                Flow::Normal => {}
+                other => return other,
+            }
+        }
+        Flow::Normal
+    }
+
+    fn exec_stmt(&mut self, stmt: &Stmt) -> Flow {
         match stmt {
-            Stmt::Assign { name, value, .. } => {
-                let v = self.eval_expr(value)?;
-                self.vars.insert(name.clone(), v);
-                Ok(())
+            Stmt::Assign { name, value, .. } => match self.eval_expr(value) {
+                Ok(v) => {
+                    self.set_var(name.clone(), v);
+                    Flow::Normal
+                }
+                Err(e) => Flow::Thrown(e),
+            },
+            Stmt::IndexAssign {
+                target,
+                index,
+                value,
+                ..
+            } => {
+                let idx_val = match self.eval_expr(index) {
+                    Ok(v) => v,
+                    Err(e) => return Flow::Thrown(e),
+                };
+                let new_val = match self.eval_expr(value) {
+                    Ok(v) => v,
+                    Err(e) => return Flow::Thrown(e),
+                };
+                let idx = idx_val.to_number();
+                if idx.is_nan() || idx < 0.0 {
+                    return Flow::Thrown(RuntimeError {
+                        message: format!(
+                            "ArrayIndexOutOfBoundsEnterpriseException: invalid index '{idx}'"
+                        ),
+                    });
+                }
+                let idx = idx as usize;
+                let mut cur = self.get_var(target);
+                match &mut cur {
+                    Value::Array(items) => {
+                        if idx >= items.len() {
+                            // JS-style sparse array holes filled with `undefined`!
+                            items.resize(idx + 1, Value::Undefined);
+                        }
+                        items[idx] = new_val;
+                        self.set_var(target.clone(), cur);
+                        Flow::Normal
+                    }
+                    _ => Flow::Thrown(RuntimeError {
+                        message: format!(
+                            "TypeError: cannot index-assign '{}' of type '{}'",
+                            target,
+                            cur.type_of()
+                        ),
+                    }),
+                }
+            }
+            Stmt::PropAssign {
+                target,
+                prop,
+                value,
+                ..
+            } => {
+                let new_val = match self.eval_expr(value) {
+                    Ok(v) => v,
+                    Err(e) => return Flow::Thrown(e),
+                };
+                let mut cur = self.get_var(target);
+                match &mut cur {
+                    Value::Object(map) => {
+                        map.insert(prop.clone(), new_val);
+                        self.set_var(target.clone(), cur);
+                        Flow::Normal
+                    }
+                    Value::Null => Flow::Thrown(RuntimeError {
+                        message: format!(
+                            "java.lang.NullPointerSegfaultException: cannot set property '->{prop}' on null"
+                        ),
+                    }),
+                    _ => Flow::Thrown(RuntimeError {
+                        message: format!(
+                            "TypeError: cannot set property '->{prop}' on value of type '{}'",
+                            cur.type_of()
+                        ),
+                    }),
+                }
             }
             Stmt::Free { target, .. } => {
-                let v = self.eval_expr(target)?;
+                let v = match self.eval_expr(target) {
+                    Ok(v) => v,
+                    Err(e) => return Flow::Thrown(e),
+                };
                 match v {
                     Value::Pointer(Some(idx)) => match self.heap.get_mut(idx) {
                         Some(slot @ Some(_)) => {
                             *slot = None;
-                            Ok(())
+                            Flow::Normal
                         }
-                        Some(None) => Err(RuntimeError {
+                        Some(None) => Flow::Thrown(RuntimeError {
                             message: "DoubleFreeCoreDumpException: pointer was already freed (SIGABRT)".to_string(),
                         }),
-                        None => Err(RuntimeError {
+                        None => Flow::Thrown(RuntimeError {
                             message: "InvalidPointerFreeException: corrupted enterprise heap address".to_string(),
                         }),
                     },
-                    Value::Null | Value::Pointer(None) => Err(RuntimeError {
+                    Value::Null | Value::Pointer(None) => Flow::Thrown(RuntimeError {
                         message: "java.lang.NullPointerSegfaultException: attempted to free(null) (SIGSEGV 0x00000000)".to_string(),
                     }),
-                    other => Err(RuntimeError {
+                    other => Flow::Thrown(RuntimeError {
                         message: format!(
                             "TypeError: cannot free() value of type '{}'",
                             other.type_of()
@@ -191,34 +367,86 @@ impl<'a, W: Write> Evaluator<'a, W> {
                     }),
                 }
             }
+            Stmt::Return { value, .. } => {
+                let v = match value {
+                    Some(expr) => match self.eval_expr(expr) {
+                        Ok(v) => v,
+                        Err(e) => return Flow::Thrown(e),
+                    },
+                    None => Value::Undefined,
+                };
+                Flow::Return(v)
+            }
+            Stmt::Throw { expr, .. } => match self.eval_expr(expr) {
+                Ok(v) => Flow::Thrown(RuntimeError {
+                    message: format!("Uncaught EverythingException: {}", v.to_display_string()),
+                }),
+                Err(e) => Flow::Thrown(e),
+            },
+            Stmt::TryCatch {
+                try_body,
+                catch_var,
+                catch_body,
+                finally_body,
+                ..
+            } => {
+                let outcome = match self.exec_block(try_body) {
+                    Flow::Thrown(err) => {
+                        self.set_var(catch_var.clone(), Value::String(err.message));
+                        self.exec_block(catch_body)
+                    }
+                    other => other,
+                };
+                if !finally_body.is_empty() {
+                    match self.exec_block(finally_body) {
+                        Flow::Normal => outcome,
+                        finally_override => finally_override,
+                    }
+                } else {
+                    outcome
+                }
+            }
             Stmt::Unless {
                 condition, body, ..
             } => {
-                let cond = self.eval_expr(condition)?;
+                let cond = match self.eval_expr(condition) {
+                    Ok(v) => v,
+                    Err(e) => return Flow::Thrown(e),
+                };
                 if !cond.is_truthy() {
-                    self.exec_block(body)?;
+                    self.exec_block(body)
+                } else {
+                    Flow::Normal
                 }
-                Ok(())
             }
             Stmt::While {
                 condition, body, ..
             } => {
                 let mut iterations = 0usize;
-                while self.eval_expr(condition)?.is_truthy() {
+                loop {
+                    let cond = match self.eval_expr(condition) {
+                        Ok(v) => v,
+                        Err(e) => return Flow::Thrown(e),
+                    };
+                    if !cond.is_truthy() {
+                        return Flow::Normal;
+                    }
                     iterations += 1;
                     if iterations > MAX_LOOP_ITERATIONS {
-                        return Err(RuntimeError {
+                        return Flow::Thrown(RuntimeError {
                             message: "EnterpriseLoopQuotaExceededException: loop exceeded 100,000 iterations".to_string(),
                         });
                     }
-                    self.exec_block(body)?;
+                    match self.exec_block(body) {
+                        Flow::Normal => {}
+                        other => return other,
+                    }
                 }
-                Ok(())
             }
-            Stmt::Expr { expr, .. } => {
-                self.eval_expr(expr)?;
-                Ok(())
-            }
+            Stmt::Expr { expr, .. } => match self.eval_expr(expr) {
+                Ok(_) => Flow::Normal,
+                Err(e) => Flow::Thrown(e),
+            },
         }
     }
 
@@ -231,9 +459,13 @@ impl<'a, W: Write> Evaluator<'a, W> {
             Expr::Undefined(_) => Ok(Value::Undefined),
             Expr::Nil(_) => Ok(Value::Nil),
             Expr::NaN(_) => Ok(Value::Number(f64::NAN)),
-            Expr::Variable(name, _) => {
-                // JS/PHP style: reading an undeclared variable silently yields `undefined`
-                Ok(self.vars.get(name).cloned().unwrap_or(Value::Undefined))
+            Expr::Variable(name, _) => Ok(self.get_var(name)),
+            Expr::ArrayLit(items, _) => {
+                let mut vals = Vec::with_capacity(items.len());
+                for item in items {
+                    vals.push(self.eval_expr(item)?);
+                }
+                Ok(Value::Array(vals))
             }
             Expr::Alloc(inner, _) => {
                 let val = self.eval_expr(inner)?;
@@ -245,6 +477,41 @@ impl<'a, W: Write> Evaluator<'a, W> {
                 // TypeScript `as any`: evaluates inner, then silently poisons to `undefined`
                 let _ = self.eval_expr(inner)?;
                 Ok(Value::Undefined)
+            }
+            Expr::Index { target, index, .. } => {
+                let t = self.eval_expr(target)?;
+                let i = self.eval_expr(index)?;
+                match t {
+                    Value::Array(items) => {
+                        let idx = i.to_number();
+                        if idx.is_nan() || idx < 0.0 {
+                            Ok(Value::Undefined)
+                        } else {
+                            Ok(items.get(idx as usize).cloned().unwrap_or(Value::Undefined))
+                        }
+                    }
+                    Value::Object(map) => {
+                        let key = i.to_display_string();
+                        Ok(map.get(&key).cloned().unwrap_or(Value::Undefined))
+                    }
+                    Value::Null => Err(RuntimeError {
+                        message: "java.lang.NullPointerSegfaultException: cannot index into null"
+                            .to_string(),
+                    }),
+                    _ => Ok(Value::Undefined),
+                }
+            }
+            Expr::PropAccess { target, prop, .. } => {
+                let t = self.eval_expr(target)?;
+                match t {
+                    Value::Object(map) => Ok(map.get(prop).cloned().unwrap_or(Value::Undefined)),
+                    Value::Null => Err(RuntimeError {
+                        message: format!(
+                            "java.lang.NullPointerSegfaultException: cannot read property '->{prop}' of null"
+                        ),
+                    }),
+                    _ => Ok(Value::Undefined),
+                }
             }
             Expr::Unary { op, expr, .. } => {
                 let v = self.eval_expr(expr)?;
@@ -277,11 +544,34 @@ impl<'a, W: Write> Evaluator<'a, W> {
             Expr::Binary {
                 left, op, right, ..
             } => {
+                // Short-circuit JS-style && and || (return operand value!)
+                if matches!(op, BinOp::And) {
+                    let l = self.eval_expr(left)?;
+                    return if !l.is_truthy() {
+                        Ok(l)
+                    } else {
+                        self.eval_expr(right)
+                    };
+                }
+                if matches!(op, BinOp::Or) {
+                    let l = self.eval_expr(left)?;
+                    return if l.is_truthy() {
+                        Ok(l)
+                    } else {
+                        self.eval_expr(right)
+                    };
+                }
                 let l = self.eval_expr(left)?;
                 let r = self.eval_expr(right)?;
                 match op {
                     BinOp::Add => {
-                        if matches!(l, Value::String(_)) || matches!(r, Value::String(_)) {
+                        if matches!(l, Value::String(_))
+                            || matches!(r, Value::String(_))
+                            || matches!(l, Value::Array(_))
+                            || matches!(r, Value::Array(_))
+                            || matches!(l, Value::Object(_))
+                            || matches!(r, Value::Object(_))
+                        {
                             Ok(Value::String(format!(
                                 "{}{}",
                                 l.to_display_string(),
@@ -294,6 +584,7 @@ impl<'a, W: Write> Evaluator<'a, W> {
                     BinOp::Sub => Ok(Value::Number(l.to_number() - r.to_number())),
                     BinOp::Mul => Ok(Value::Number(l.to_number() * r.to_number())),
                     BinOp::Div => Ok(Value::Number(l.to_number() / r.to_number())),
+                    BinOp::Mod => Ok(Value::Number(l.to_number() % r.to_number())),
                     BinOp::LooseEq => Ok(Value::Bool(l.loose_eq(&r))),
                     BinOp::LooseNeq => Ok(Value::Bool(!l.loose_eq(&r))),
                     BinOp::StrictEq => Ok(Value::Bool(l.strict_eq(&r))),
@@ -302,6 +593,18 @@ impl<'a, W: Write> Evaluator<'a, W> {
                     BinOp::LtEq => Ok(Value::Bool(l.to_number() <= r.to_number())),
                     BinOp::Gt => Ok(Value::Bool(l.to_number() > r.to_number())),
                     BinOp::GtEq => Ok(Value::Bool(l.to_number() >= r.to_number())),
+                    BinOp::And | BinOp::Or => unreachable!(),
+                }
+            }
+            Expr::StaticCall { method, args, .. } => {
+                let mut evaluated = Vec::with_capacity(args.len());
+                for a in args {
+                    evaluated.push(self.eval_expr(a)?);
+                }
+                if self.methods.contains_key(method) {
+                    self.call_user_method(method, &evaluated)
+                } else {
+                    self.call_builtin(method, &evaluated)
                 }
             }
             Expr::Call { callee, args, .. } => {
@@ -309,8 +612,46 @@ impl<'a, W: Write> Evaluator<'a, W> {
                 for a in args {
                     evaluated.push(self.eval_expr(a)?);
                 }
-                self.call_builtin(callee, &evaluated)
+                if self.methods.contains_key(callee) {
+                    self.call_user_method(callee, &evaluated)
+                } else {
+                    self.call_builtin(callee, &evaluated)
+                }
             }
+        }
+    }
+
+    fn call_user_method(&mut self, name: &str, args: &[Value]) -> Result<Value, RuntimeError> {
+        if self.depth >= MAX_CALL_DEPTH {
+            return Err(RuntimeError {
+                message:
+                    "java.lang.StackOverflowEnterpriseBeanError: recursion limit (512) exceeded"
+                        .to_string(),
+            });
+        }
+        let method = self
+            .methods
+            .get(name)
+            .cloned()
+            .ok_or_else(|| RuntimeError {
+                message: format!("NoSuchMethodEnterpriseException: '{name}'"),
+            })?;
+        let mut frame = HashMap::new();
+        for (idx, param) in method.params.iter().enumerate() {
+            frame.insert(
+                param.clone(),
+                args.get(idx).cloned().unwrap_or(Value::Undefined),
+            );
+        }
+        self.scopes.push(frame);
+        self.depth += 1;
+        let result = self.exec_block(&method.body);
+        self.depth -= 1;
+        self.scopes.pop();
+        match result {
+            Flow::Normal => Ok(Value::Undefined),
+            Flow::Return(v) => Ok(v),
+            Flow::Thrown(e) => Err(e),
         }
     }
 
@@ -346,9 +687,25 @@ impl<'a, W: Write> Evaluator<'a, W> {
                     None => Ok(Value::Undefined),
                 }
             }
-            "arrayLength" => {
-                // Intentionally unhelpful inconsistent stdlib alias
-                Ok(Value::Number(f64::NAN))
+            "arrayLength" => match args.first() {
+                // Returns real length on arrays, still returns NaN on strings (intentional stdlib pain!)
+                Some(Value::Array(items)) => Ok(Value::Number(items.len() as f64)),
+                _ => Ok(Value::Number(f64::NAN)),
+            },
+            "array_push" => match args.first() {
+                Some(Value::Array(items)) => {
+                    let mut next = items.clone();
+                    if let Some(item) = args.get(1) {
+                        next.push(item.clone());
+                    }
+                    Ok(Value::Array(next))
+                }
+                _ => Ok(Value::Undefined),
+            },
+            "Object_New" => Ok(Value::Object(BTreeMap::new())),
+            "JSON_StringifyFactory" => {
+                let val = args.first().cloned().unwrap_or(Value::Undefined);
+                Ok(Value::String(val.to_json_string()))
             }
             "TypeScript_AssertNominalNumber" => {
                 let val = args.first().cloned().unwrap_or(Value::Undefined);

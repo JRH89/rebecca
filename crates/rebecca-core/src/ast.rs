@@ -1,10 +1,20 @@
 use crate::span::Span;
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct MethodDef {
+    pub name: String,
+    pub params: Vec<String>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Program {
     pub header_guard: String,
+    pub includes: Vec<String>,
     pub package: Vec<String>,
     pub class_name: String,
+    pub methods: Vec<MethodDef>,
     pub body: Vec<Stmt>,
 }
 
@@ -15,8 +25,35 @@ pub enum Stmt {
         value: Expr,
         span: Span,
     },
+    IndexAssign {
+        target: String,
+        index: Expr,
+        value: Expr,
+        span: Span,
+    },
+    PropAssign {
+        target: String,
+        prop: String,
+        value: Expr,
+        span: Span,
+    },
     Free {
         target: Expr,
+        span: Span,
+    },
+    Return {
+        value: Option<Expr>,
+        span: Span,
+    },
+    Throw {
+        expr: Expr,
+        span: Span,
+    },
+    TryCatch {
+        try_body: Vec<Stmt>,
+        catch_var: String,
+        catch_body: Vec<Stmt>,
+        finally_body: Vec<Stmt>,
         span: Span,
     },
     Unless {
@@ -45,8 +82,19 @@ pub enum Expr {
     Nil(Span),
     NaN(Span),
     Variable(String, Span),
+    ArrayLit(Vec<Expr>, Span),
     Alloc(Box<Expr>, Span),
     AsAny(Box<Expr>, Span),
+    Index {
+        target: Box<Expr>,
+        index: Box<Expr>,
+        span: Span,
+    },
+    PropAccess {
+        target: Box<Expr>,
+        prop: String,
+        span: Span,
+    },
     Unary {
         op: UnaryOp,
         expr: Box<Expr>,
@@ -63,6 +111,12 @@ pub enum Expr {
         args: Vec<Expr>,
         span: Span,
     },
+    StaticCall {
+        class_name: String,
+        method: String,
+        args: Vec<Expr>,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -76,11 +130,15 @@ impl Expr {
             | Expr::Nil(s)
             | Expr::NaN(s)
             | Expr::Variable(_, s)
+            | Expr::ArrayLit(_, s)
             | Expr::Alloc(_, s)
             | Expr::AsAny(_, s)
+            | Expr::Index { span: s, .. }
+            | Expr::PropAccess { span: s, .. }
             | Expr::Unary { span: s, .. }
             | Expr::Binary { span: s, .. }
-            | Expr::Call { span: s, .. } => *s,
+            | Expr::Call { span: s, .. }
+            | Expr::StaticCall { span: s, .. } => *s,
         }
     }
 }
@@ -99,6 +157,9 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
+    Mod,
+    And,
+    Or,
     LooseEq,
     LooseNeq,
     StrictEq,

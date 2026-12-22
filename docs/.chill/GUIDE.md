@@ -80,7 +80,7 @@
 
   Elements: page heading subheading text muted small strong code quote
             card grid row stack box list item badge alert empty stat
-            avatar link button image table divider spacer section hero
+            avatar link button image table divider spacer section hero progress
   Forms:    form field textarea checkbox select submit
 
   Everything is escaped and styled for you. Pick a color with
@@ -92,12 +92,19 @@
 
       get "/posts/:id" { ... }       :id arrives as $id
       post "/posts" { ... }          the form arrives as $form
+      put "/posts/:id" { ... }       also patch and delete (via _method or HTTP)
+      delete "/posts/:id" { ... }
 
-  Also $query (the ?a=b part) and $params (everything). Inside a route:
-  redirect("/x", "Saved."), flash("Hi"), status(422), not_found(), and
-  json($value) for an API.
+  Also $query (the ?a=b part), $params (everything), and $files (uploads).
+  Inside a route: redirect("/x", "Saved."), flash("Hi"), status(422),
+  not_found(), save_upload($files.photo), and json($value) for an API.
+  POST/PUT/PATCH routes accept both HTML forms and `application/json`.
 
-  Every form gets a hidden security token automatically, and posts
+  Forms accept optional `"put"`, `"patch"`, `"delete"`, or `"multipart"`:
+      form("/posts/1", "delete") { submit("Delete", "danger") }
+      form("/upload", "multipart") { field("photo", "Photo", "file"); submit("Upload") }
+
+  Every browser form gets a hidden security token automatically, and posts
   without one are refused.
 
 
@@ -116,6 +123,8 @@
 
       Post.all()  Post.latest(10)  Post.count()  Post.first()  Post.last()
       Post.find($id)  Post.find_by("title", "Hi")  Post.where({ published: true })
+      Post.paginate($page, 10)  Post.search("title", $q)  Post.order_by("likes", "desc")
+      pagination($p, "/posts")       renders Previous / Page X of Y / Next
       $post = Post.create($form)     only real fields are kept, text from
       Post.update($id, $form)        forms becomes numbers and bools, and
       Post.delete($id)               password fields are hashed
@@ -161,8 +170,16 @@
 
   In the browser, errors show the same thing (in dev). debug($x) prints a
   value to the server log and shows it on the page. `rebecca check file`
-  checks without running. In the editor, ]d jumps to the next problem and
-  :run runs the file or starts the app.
+  checks without running.
+
+  THE TUI IDE (`rebecca edit`)
+
+      Ctrl-B      toggle left file tree sidebar (j/k, Enter open, a/A/r/d manage)
+      Ctrl-P      fuzzy file finder across the workspace
+      gt / gT     switch open buffer tabs (:bn :bp :bd, or click tabs with mouse)
+      Ctrl-J      toggle/focus bottom IDE panel (Output / Problems / Routes / DB)
+      F2-F5       jump to Problems (F2), Routes (F3), DB (F4), or Run (F5)
+      ]d / [d     jump to next/previous problem (:help inside for full keys)
 
   Now go build something, and let them keep hating it.
 

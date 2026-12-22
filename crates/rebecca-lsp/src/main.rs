@@ -1,3 +1,4 @@
+mod intel;
 mod json;
 
 use std::collections::{BTreeMap, HashMap};
@@ -89,6 +90,43 @@ fn main() {
                     let _ = write_lsp_message(&mut writer, &notif);
                 }
             }
+            "textDocument/hover" => {
+                if let Some(req_id) = id {
+                    let (uri, line, character) = extract_doc_pos(&msg);
+                    let text = documents.get(&uri).map(String::as_str).unwrap_or("");
+                    let result = intel::hover(text, line, character);
+                    let _ = write_lsp_message(&mut writer, &ok_response(req_id, result));
+                }
+            }
+            "textDocument/completion" => {
+                if let Some(req_id) = id {
+                    let (uri, line, character) = extract_doc_pos(&msg);
+                    let text = documents.get(&uri).map(String::as_str).unwrap_or("");
+                    let result = intel::completion(text, line, character);
+                    let _ = write_lsp_message(&mut writer, &ok_response(req_id, result));
+                }
+            }
+            "textDocument/definition" => {
+                if let Some(req_id) = id {
+                    let (uri, line, character) = extract_doc_pos(&msg);
+                    let text = documents.get(&uri).map(String::as_str).unwrap_or("");
+                    let result = intel::definition(&uri, text, line, character);
+                    let _ = write_lsp_message(&mut writer, &ok_response(req_id, result));
+                }
+            }
+            "textDocument/formatting" => {
+                if let Some(req_id) = id {
+                    let uri = msg
+                        .get("params")
+                        .and_then(|p| p.get("textDocument"))
+                        .and_then(|d| d.get("uri"))
+                        .and_then(Json::as_str)
+                        .unwrap_or("");
+                    let text = documents.get(uri).map(String::as_str).unwrap_or("");
+                    let result = intel::format_document(text);
+                    let _ = write_lsp_message(&mut writer, &ok_response(req_id, result));
+                }
+            }
             "textDocument/semanticTokens/full" => {
                 if let Some(req_id) = id {
                     let uri = msg
@@ -161,6 +199,41 @@ fn write_lsp_message<W: Write>(writer: &mut W, payload: &Json) -> io::Result<()>
     writer.flush()
 }
 
+fn ok_response(req_id: Json, result: Json) -> Json {
+    let mut resp = BTreeMap::new();
+    resp.insert("jsonrpc".into(), Json::String("2.0".into()));
+    resp.insert("id".into(), req_id);
+    resp.insert("result".into(), result);
+    Json::Object(resp)
+}
+
+fn extract_doc_pos(msg: &Json) -> (String, usize, usize) {
+    let params = msg.get("params");
+    let uri = params
+        .and_then(|p| p.get("textDocument"))
+        .and_then(|d| d.get("uri"))
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .to_string();
+    let line = params
+        .and_then(|p| p.get("position"))
+        .and_then(|p| p.get("line"))
+        .and_then(|n| match n {
+            Json::Number(v) => Some(*v as usize),
+            _ => None,
+        })
+        .unwrap_or(0);
+    let character = params
+        .and_then(|p| p.get("position"))
+        .and_then(|p| p.get("character"))
+        .and_then(|n| match n {
+            Json::Number(v) => Some(*v as usize),
+            _ => None,
+        })
+        .unwrap_or(0);
+    (uri, line, character)
+}
+
 fn build_initialize_response(req_id: Json) -> Json {
     let token_types: Vec<Json> = PURPLE_ERROR_TOKEN_TYPES
         .iter()
@@ -175,8 +248,18 @@ fn build_initialize_response(req_id: Json) -> Json {
     semantic_tokens.insert("legend".into(), Json::Object(legend));
     semantic_tokens.insert("full".into(), Json::Bool(true));
 
+    let mut completion_opts = BTreeMap::new();
+    completion_opts.insert(
+        "triggerCharacters".into(),
+        Json::Array(vec![Json::String("$".into()), Json::String(".".into())]),
+    );
+
     let mut capabilities = BTreeMap::new();
     capabilities.insert("textDocumentSync".into(), Json::Number(1.0)); // Full sync
+    capabilities.insert("hoverProvider".into(), Json::Bool(true));
+    capabilities.insert("completionProvider".into(), Json::Object(completion_opts));
+    capabilities.insert("definitionProvider".into(), Json::Bool(true));
+    capabilities.insert("documentFormattingProvider".into(), Json::Bool(true));
     capabilities.insert(
         "semanticTokensProvider".into(),
         Json::Object(semantic_tokens),

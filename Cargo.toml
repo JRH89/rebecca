@@ -11,3 +11,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/JRH89/rebecca"
+
+# Password hashing is slow without optimizations, so dev builds of the core are optimized too.
+[profile.dev.package.rebecca-core]
+opt-level = 2

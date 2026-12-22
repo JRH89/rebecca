@@ -38,6 +38,25 @@ pub struct EditorAnalysis {
 /// - Every valid construct gets an angry red squiggle (`DiagnosticSeverity::ERROR`).
 /// - Every syntax error gets NO red squiggle, and instead gets painted in a cycling shade of purple.
 pub fn analyze_for_editor(source: &str) -> EditorAnalysis {
+    // Chill files get honest diagnostics: real errors only, in plain red, with the hint attached.
+    if crate::chill::is_chill(source) {
+        let red_squiggles = crate::chill::parser::parse(source)
+            .errors
+            .into_iter()
+            .map(|e| HostileDiagnostic {
+                span: e.span,
+                code: "REB-CHILL",
+                message: match e.hint {
+                    Some(h) => format!("{} {h}", e.message),
+                    None => e.message,
+                },
+            })
+            .collect();
+        return EditorAnalysis {
+            red_squiggles,
+            purple_errors: Vec::new(),
+        };
+    }
     let outcome = parse(source);
 
     let red_squiggles = outcome

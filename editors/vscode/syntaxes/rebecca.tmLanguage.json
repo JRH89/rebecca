@@ -3,12 +3,24 @@
   "name": "Rebecca",
   "scopeName": "source.rebecca",
   "patterns": [
-    { "include": "#comments" },
-    { "include": "#preprocessor" },
-    { "include": "#keywords" },
-    { "include": "#variables" },
-    { "include": "#strings" },
-    { "include": "#numbers" }
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#preprocessor"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#variables"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#numbers"
+    }
   ],
   "repository": {
     "comments": {
@@ -27,6 +39,10 @@
     "preprocessor": {
       "patterns": [
         {
+          "name": "meta.preprocessor.chill.rebecca",
+          "match": "^#define\\s+CHILL\\s*$"
+        },
+        {
           "name": "meta.preprocessor.rebecca",
           "match": "#(ifndef|define|endif|pragma)\\b"
         }
@@ -36,11 +52,31 @@
       "patterns": [
         {
           "name": "keyword.control.rebecca",
+          "match": "\\b(if|else|for|in|fn|return|break|continue|and|or|not|model)\\b"
+        },
+        {
+          "name": "keyword.control.rebecca",
           "match": "\\b(package|public|static|final|class|extends|void|main|throws|unless|while|do|end|typeof|as|any|alloc|free)\\b"
         },
         {
           "name": "constant.language.rebecca",
           "match": "\\b(true|false|null|undefined|nil|NaN)\\b"
+        },
+        {
+          "name": "keyword.other.route.rebecca",
+          "match": "^\\s*(get|post|put|patch|delete)(?=\\s+\")"
+        },
+        {
+          "name": "storage.type.field.rebecca",
+          "match": "(?<=:)\\s*(text|longtext|number|bool|email|password|date|url)\\b|\\b(required|unique)\\b"
+        },
+        {
+          "name": "support.function.element.rebecca",
+          "match": "\\b(page|heading|subheading|text|muted|small|strong|code|quote|card|grid|row|stack|box|list|item|badge|empty|spacer|divider|section|hero|alert|stat|avatar|link|button|image|table|form|field|textarea|checkbox|select|submit|auth|app|nav)\\b(?=\\s*[({]|\\s*$)"
+        },
+        {
+          "name": "entity.name.type.model.rebecca",
+          "match": "\\b[A-Z][A-Za-z0-9]*\\b"
         }
       ]
     },
@@ -62,6 +98,29 @@
             {
               "name": "constant.character.escape.rebecca",
               "match": "\\\\."
+            },
+            {
+              "name": "meta.interpolation.rebecca",
+              "begin": "\\{",
+              "end": "\\}",
+              "beginCaptures": {
+                "0": {
+                  "name": "punctuation.section.interpolation.rebecca"
+                }
+              },
+              "endCaptures": {
+                "0": {
+                  "name": "punctuation.section.interpolation.rebecca"
+                }
+              },
+              "patterns": [
+                {
+                  "include": "#variables"
+                },
+                {
+                  "include": "#numbers"
+                }
+              ]
             }
           ]
         }

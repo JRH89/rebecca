@@ -226,7 +226,12 @@ fn build_hostile_diagnostics(uri: &str, text: &str) -> Json {
             diag.insert("range".into(), Json::Object(range));
             diag.insert("severity".into(), Json::Number(1.0)); // 1 = Error (RED SQUIGGLE!)
             diag.insert("code".into(), Json::String(d.code.to_string()));
-            diag.insert("source".into(), Json::String("rebecca-hostile-lsp".into()));
+            let source = if d.code == "REB-CHILL" {
+                "rebecca"
+            } else {
+                "rebecca-hostile-lsp"
+            };
+            diag.insert("source".into(), Json::String(source.into()));
             diag.insert("message".into(), Json::String(d.message));
             Json::Object(diag)
         })

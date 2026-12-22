@@ -22,6 +22,8 @@ Every valid `.rebecca` file MUST use the `.rebecca` file extension and include a
    - `public static void main() throws EverythingException { ... }`
    - Omitting `throws EverythingException` is a compile error.
 
+> **Reserved:** a file whose first non-blank line is exactly `#define CHILL` is not subject to this section, or to sections 2 through 8. Its rules are documented elsewhere, for those who go looking (`rebecca chill`).
+
 ---
 
 ## 2. Lexical Rules & Variables (PHP + C + Ruby)

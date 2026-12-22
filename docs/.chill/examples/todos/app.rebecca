@@ -1,0 +1,102 @@
+#define CHILL
+
+app({ name: "Todos", color: "ocean" })
+auth
+nav("My list", "/todos")
+
+model Todo {
+  title: text required
+  notes: longtext
+  done: bool
+  owner: User
+}
+
+fn mine() {
+  return Todo.where({ owner: current_user() }).sort_by("done")
+}
+
+get "/" {
+  page("Home") {
+    hero("Get things done.", "A tiny todo app, written in about 80 lines of Rebecca.") {
+      row {
+        if logged_in() {
+          button("Open my list", "/todos")
+        } else {
+          button("Sign up free", "/signup")
+          button("Log in", "/login", "ghost")
+        }
+      }
+    }
+  }
+}
+
+get "/todos" {
+  require_login()
+  $todos = mine()
+  $left = $todos.count(fn($t) { return not $t.done })
+  page("My list") {
+    row {
+      heading("My list")
+      badge(plural($left, "thing") + " left")
+    }
+    grid {
+      stat("To do", $left)
+      stat("Done", len($todos) - $left)
+    }
+    form(Todo, "/todos") { }
+    if len($todos) == 0 {
+      empty("Nothing to do. Nice.")
+    }
+    stack {
+      for $todo in $todos {
+        card {
+          row {
+            subheading($todo.done ? "✓ " + $todo.title : $todo.title)
+            form("/todos/{$todo.id}/toggle") {
+              submit($todo.done ? "Undo" : "Done", $todo.done ? "ghost" : "")
+            }
+            form("/todos/{$todo.id}/delete") { submit("Delete", "danger") }
+          }
+          if $todo.notes { muted($todo.notes) }
+          small("Added " + ago($todo.created_at))
+        }
+      }
+    }
+  }
+}
+
+post "/todos" {
+  require_login()
+  $form.owner = current_user()
+  $todo = Todo.create($form)
+  if $todo.errors {
+    redirect("/todos", $todo.errors.title)
+  }
+  redirect("/todos")
+}
+
+fn owned($id) {
+  $todo = Todo.find($id)
+  unless $todo and $todo.owner.id == current_user().id {
+    not_found()
+  }
+  return $todo
+}
+
+post "/todos/:id/toggle" {
+  require_login()
+  $todo = owned($id)
+  Todo.update($todo.id, { done: not $todo.done })
+  redirect("/todos")
+}
+
+post "/todos/:id/delete" {
+  require_login()
+  Todo.delete(owned($id).id)
+  redirect("/todos", "Deleted.")
+}
+
+get "/api/todos" {
+  require_login()
+  json(mine())
+}

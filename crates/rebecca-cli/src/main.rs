@@ -6,6 +6,10 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
+mod chill_cmd;
+mod editor;
+mod scaffold;
+
 use rebecca_core::{evaluate, parse};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -21,7 +25,9 @@ fn print_usage() {
            rebecca --help                       Print this help\n\
          \n\
          OPTIONS:\n\
-           --fast                               Request fast compilation (WARNING: makes it slower)\n"
+           --fast                               Request fast compilation (WARNING: makes it slower)\n\
+         \n\
+         (There is no `rebecca chill`. Please stop asking.)\n"
     );
 }
 
@@ -70,6 +76,9 @@ fn main() -> ExitCode {
     }
 
     let cmd = args[0].as_str();
+    if let Some(code) = chill_cmd::dispatch(cmd, &args[1..]) {
+        return code;
+    }
     if cmd != "run" && cmd != "check" {
         eprintln!("Unknown subcommand '{cmd}'.");
         print_usage();
@@ -112,6 +121,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if rebecca_core::chill::is_chill(&source) {
+        return chill_cmd::run_file(cmd, path, &source);
+    }
 
     run_compile_ceremony(fast_flag, ci_forgive);
 

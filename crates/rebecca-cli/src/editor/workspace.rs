@@ -467,11 +467,21 @@ impl GitStatus {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitEntry {
+    pub path: PathBuf,
+    pub rel: String,
+    pub staged: Option<GitStatus>,
+    pub unstaged: Option<GitStatus>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GitInfo {
+    pub toplevel: Option<PathBuf>,
     pub branch: Option<String>,
     pub files: HashMap<PathBuf, GitStatus>,
     pub dirty_dirs: HashSet<PathBuf>,
+    pub entries: Vec<GitEntry>,
 }
 
 impl GitInfo {
@@ -483,6 +493,29 @@ impl GitInfo {
     pub fn dir_is_dirty(&self, path: &Path) -> bool {
         let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         self.dirty_dirs.contains(&key)
+    }
+
+    pub fn staged_entries(&self) -> Vec<&GitEntry> {
+        self.entries.iter().filter(|e| e.staged.is_some()).collect()
+    }
+
+    pub fn unstaged_entries(&self) -> Vec<&GitEntry> {
+        self.entries
+            .iter()
+            .filter(|e| e.unstaged.is_some())
+            .collect()
+    }
+}
+
+fn char_to_status(c: char) -> Option<GitStatus> {
+    match c {
+        'M' => Some(GitStatus::Modified),
+        'A' => Some(GitStatus::Added),
+        'D' => Some(GitStatus::Deleted),
+        'R' | 'C' => Some(GitStatus::Renamed),
+        'U' => Some(GitStatus::Conflict),
+        '?' => Some(GitStatus::Untracked),
+        _ => None,
     }
 }
 
@@ -513,10 +546,12 @@ pub fn scan_git(root: &Path) -> GitInfo {
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| Some("main".to_string()));
 
     let mut files = HashMap::new();
     let mut dirty_dirs = HashSet::new();
+    let mut entries = Vec::new();
 
     if let Ok(st_out) = Command::new("git")
         .arg("-C")
@@ -538,23 +573,22 @@ pub fn scan_git(root: &Path) -> GitInfo {
                     .rsplit_once(" -> ")
                     .map(|(_, new)| new)
                     .unwrap_or(raw_path)
-                    .trim_matches('"');
-                let status = if x == '?' && y == '?' {
-                    GitStatus::Untracked
+                    .trim_matches('"')
+                    .to_string();
+
+                let (staged, unstaged) = if x == '?' && y == '?' {
+                    (None, Some(GitStatus::Untracked))
                 } else if x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D') {
-                    GitStatus::Conflict
-                } else if x == 'R' || y == 'R' {
-                    GitStatus::Renamed
-                } else if x == 'D' || y == 'D' {
-                    GitStatus::Deleted
-                } else if x == 'A' {
-                    GitStatus::Added
-                } else if x == 'M' || y == 'M' {
-                    GitStatus::Modified
+                    (Some(GitStatus::Conflict), Some(GitStatus::Conflict))
                 } else {
+                    (char_to_status(x), char_to_status(y))
+                };
+
+                let Some(summary) = unstaged.or(staged) else {
                     continue;
                 };
-                let joined = toplevel.join(rel);
+
+                let joined = toplevel.join(&rel);
                 let canon = fs::canonicalize(&joined).unwrap_or(joined);
                 let mut cur = canon.parent();
                 while let Some(dir) = cur {
@@ -564,16 +598,127 @@ pub fn scan_git(root: &Path) -> GitInfo {
                     }
                     cur = dir.parent();
                 }
-                files.insert(canon, status);
+                files.insert(canon.clone(), summary);
+                entries.push(GitEntry {
+                    path: canon,
+                    rel,
+                    staged,
+                    unstaged,
+                });
             }
         }
     }
 
     GitInfo {
+        toplevel: Some(toplevel),
         branch,
         files,
         dirty_dirs,
+        entries,
     }
+}
+
+pub fn git_stage(root: &Path, path: &Path) -> Result<(), String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .arg("add")
+        .arg("--")
+        .arg(path)
+        .output()
+        .map_err(|e| format!("git add failed: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+pub fn git_stage_all(root: &Path) -> Result<(), String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["add", "-A"])
+        .output()
+        .map_err(|e| format!("git add -A failed: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+pub fn git_unstage(root: &Path, path: &Path) -> Result<(), String> {
+    // Works on repos with commits; falls back to `git rm --cached` on unborn HEAD
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["reset", "HEAD", "--"])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("git reset failed: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let fallback = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rm", "--cached", "-q", "--"])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("git unstage failed: {e}"))?;
+    if fallback.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+pub fn git_commit(root: &Path, message: &str) -> Result<String, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["commit", "-m", message])
+        .output()
+        .map_err(|e| format!("git commit failed: {e}"))?;
+    if out.status.success() {
+        let first = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("Committed.")
+            .trim()
+            .to_string();
+        Ok(first)
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Err(if err.is_empty() { stdout } else { err })
+    }
+}
+
+pub fn git_diff_lines(root: &Path, path: &Path, staged: bool) -> Vec<String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(root).arg("diff");
+    if staged {
+        cmd.arg("--cached");
+    }
+    cmd.arg("--").arg(path);
+    if let Ok(out) = cmd.output() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<String> = text.lines().map(String::from).collect();
+        if !lines.is_empty() {
+            return lines;
+        }
+    }
+    // Untracked file preview as added lines
+    if let Ok(content) = fs::read_to_string(path) {
+        let mut lines = vec![format!("+++ {}", path.display())];
+        for l in content.lines().take(200) {
+            lines.push(format!("+{l}"));
+        }
+        return lines;
+    }
+    vec!["No diff available.".to_string()]
 }
 
 pub fn same_path(a: &Path, b: &Path) -> bool {
@@ -666,6 +811,19 @@ mod tests {
         assert_eq!(info.file_status(&staged), Some(GitStatus::Added));
         assert_eq!(info.file_status(&untracked), Some(GitStatus::Untracked));
         assert!(info.dir_is_dirty(&dir.join("sub")));
+        assert_eq!(info.staged_entries().len(), 1);
+        assert_eq!(info.unstaged_entries().len(), 2);
+
+        // Stage modified file, check diff, unstage, and commit staged file
+        git_stage(&dir, &tracked).unwrap();
+        let diff = git_diff_lines(&dir, &tracked, true);
+        assert!(diff.iter().any(|l| l.starts_with("+$x = 2")));
+        git_unstage(&dir, &tracked).unwrap();
+        let info2 = scan_git(&dir);
+        assert_eq!(info2.staged_entries().len(), 1);
+        git_commit(&dir, "add staged file").unwrap();
+        let info3 = scan_git(&dir);
+        assert_eq!(info3.staged_entries().len(), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

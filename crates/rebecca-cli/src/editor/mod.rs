@@ -20,8 +20,8 @@ use rebecca_core::chill::lexer::KEYWORDS;
 
 use term::{Key, MouseEvent, MouseKind};
 use workspace::{
-    same_path, scan_db_lines, scan_problems, scan_routes, BottomTab, FileTree, FuzzyFinder,
-    ProblemItem, RouteItem,
+    same_path, scan_db_lines, scan_git, scan_problems, scan_routes, BottomTab, FileTree,
+    FuzzyFinder, GitInfo, GitStatus, ProblemItem, RouteItem,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +55,7 @@ struct BufferState {
     undo: Vec<Snap>,
     redo: Vec<Snap>,
     diags: Vec<Diag>,
+    purple_tokens: Vec<rebecca_core::PurpleToken>,
 }
 
 #[derive(Clone)]
@@ -100,6 +101,7 @@ struct Editor {
     search: Option<String>,
     anchor: (usize, usize),
     diags: Vec<Diag>,
+    purple_tokens: Vec<rebecca_core::PurpleToken>,
     diags_stale: bool,
     last_edit: Instant,
     output: Arc<Mutex<Vec<String>>>,
@@ -123,6 +125,7 @@ struct Editor {
     problems: Vec<ProblemItem>,
     routes: Vec<RouteItem>,
     db_lines: Vec<String>,
+    git: GitInfo,
     tab_hits: Vec<(usize, usize, usize)>, // (start_col, end_col, buf_idx)
 }
 
@@ -283,6 +286,7 @@ impl Editor {
             undo: Vec::new(),
             redo: Vec::new(),
             diags: Vec::new(),
+            purple_tokens: Vec::new(),
         };
         let mut ed = Editor {
             lines,
@@ -303,6 +307,7 @@ impl Editor {
             search: None,
             anchor: (0, 0),
             diags: Vec::new(),
+            purple_tokens: Vec::new(),
             diags_stale: true,
             last_edit: Instant::now() - Duration::from_secs(1),
             output: Arc::new(Mutex::new(Vec::new())),
@@ -325,6 +330,7 @@ impl Editor {
             problems: Vec::new(),
             routes: Vec::new(),
             db_lines: Vec::new(),
+            git: GitInfo::default(),
             tab_hits: Vec::new(),
         };
         ed.refresh_workspace_panels();
@@ -349,6 +355,7 @@ impl Editor {
             buf.undo = self.undo.clone();
             buf.redo = self.redo.clone();
             buf.diags = self.diags.clone();
+            buf.purple_tokens = self.purple_tokens.clone();
         }
     }
 
@@ -369,6 +376,7 @@ impl Editor {
         self.undo = buf.undo;
         self.redo = buf.redo;
         self.diags = buf.diags;
+        self.purple_tokens = buf.purple_tokens;
         self.diags_stale = true;
         self.pending.clear();
         self.clamp();
@@ -444,6 +452,7 @@ impl Editor {
             undo: Vec::new(),
             redo: Vec::new(),
             diags: Vec::new(),
+            purple_tokens: Vec::new(),
         };
         // Replace an untouched untitled buffer instead of keeping it empty
         if self.buffers.len() == 1 && self.buffers[0].path.is_none() && !self.buffers[0].dirty {
@@ -488,6 +497,7 @@ impl Editor {
         self.problems = scan_problems(&self.tree.root, self.path.as_deref(), &active_text);
         self.routes = scan_routes(&self.tree.root);
         self.db_lines = scan_db_lines(&self.tree.root);
+        self.git = scan_git(&self.tree.root);
     }
 
     fn switch_bottom_tab(&mut self, tab: BottomTab) {
@@ -971,7 +981,14 @@ impl Editor {
             l.char_indices().take_while(|(b, _)| *b < col).count()
         };
         let mut diags: Vec<Diag> = self.diags.iter().filter(|d| d.runtime).cloned().collect();
-        if rebecca_core::chill::is_chill(&text) {
+        let mut purple_tokens = Vec::new();
+        let is_rebecca = self
+            .path
+            .as_ref()
+            .is_none_or(|p| p.extension().and_then(|e| e.to_str()) == Some("rebecca"));
+        if !is_rebecca {
+            // Non-.rebecca files (e.g. .rs, .md, .toml) shouldn't get Rebecca parser errors
+        } else if rebecca_core::chill::is_chill(&text) {
             for e in rebecca_core::chill::parser::parse(&text).errors {
                 let col = byte_to_char(e.span.line as usize, e.span.col as usize, &self.lines);
                 diags.push(Diag {
@@ -984,13 +1001,28 @@ impl Editor {
                 });
             }
         } else if !text.trim().is_empty() {
-            for e in rebecca_core::parse(&text).errors {
-                let col = byte_to_char(e.span.line as usize, e.span.col as usize, &self.lines);
-                diags.push(Diag { line: e.span.line as usize, col, len: e.span.len as usize, message: e.message, hint: Some("This is an enterprise file. Add `#define CHILL` as the first line to make life easy.".into()), runtime: false });
+            // Hostile enterprise mode: valid syntax bleeds red squiggles; broken syntax glows in 7 shades of purple!
+            let analysis = rebecca_core::analyze_for_editor(&text);
+            for d in analysis.red_squiggles {
+                let col = byte_to_char(d.span.line as usize, d.span.col as usize, &self.lines);
+                diags.push(Diag {
+                    line: d.span.line as usize,
+                    col,
+                    len: d.span.len as usize,
+                    message: d.message,
+                    hint: None,
+                    runtime: false,
+                });
+            }
+            for mut p in analysis.purple_errors {
+                p.span.col =
+                    byte_to_char(p.span.line as usize, p.span.col as usize, &self.lines) as u32;
+                purple_tokens.push(p);
             }
         }
         diags.sort_by_key(|d| (d.line, d.col));
         self.diags = diags;
+        self.purple_tokens = purple_tokens;
         self.diags_stale = false;
     }
 
@@ -1414,7 +1446,10 @@ impl Editor {
         }
         match name {
             "w" | "write" => {
-                self.save((!arg.is_empty()).then(|| PathBuf::from(arg)));
+                if self.save((!arg.is_empty()).then(|| PathBuf::from(arg))) {
+                    self.tree.refresh();
+                    self.git = scan_git(&self.tree.root);
+                }
             }
             "wq" | "x" => {
                 if self.save((!arg.is_empty()).then(|| PathBuf::from(arg))) {
@@ -1522,6 +1557,29 @@ impl Editor {
             "problems" | "diag" | "diags" => self.switch_bottom_tab(BottomTab::Problems),
             "routes" => self.switch_bottom_tab(BottomTab::Routes),
             "db" => self.switch_bottom_tab(BottomTab::Db),
+            "git" => {
+                self.git = scan_git(&self.tree.root);
+                self.bottom_tab = BottomTab::Output;
+                self.output.lock().unwrap().clear();
+                self.out("▶ git status -sb");
+                if let Ok(out) = Command::new("git")
+                    .arg("-C")
+                    .arg(&self.tree.root)
+                    .args(["status", "-sb"])
+                    .output()
+                {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    for l in text.lines() {
+                        self.out(l);
+                    }
+                    if !out.status.success() {
+                        self.out(String::from_utf8_lossy(&out.stderr).trim());
+                    }
+                } else {
+                    self.out("git not found");
+                }
+                self.show_output = true;
+            }
             "clear" => self.output.lock().unwrap().clear(),
             "check" => {
                 self.refresh_diags();
@@ -1725,7 +1783,8 @@ impl Editor {
             }
             Key::Char('R') => {
                 self.tree.refresh();
-                self.say("Refreshed file tree.", Tone::Info);
+                self.git = scan_git(&self.tree.root);
+                self.say("Refreshed file tree & git status.", Tone::Info);
             }
             Key::Char(':') => {
                 self.mode = Mode::Command;
@@ -2780,6 +2839,18 @@ impl Editor {
                 .path
                 .as_ref()
                 .is_some_and(|p| same_path(p, &entry.path));
+            let git_status = if entry.is_dir {
+                None
+            } else {
+                self.git.file_status(&entry.path)
+            };
+            let dir_dirty = entry.is_dir && self.git.dir_is_dirty(&entry.path);
+            let badge_w = if git_status.is_some() || dir_dirty {
+                2
+            } else {
+                0
+            };
+            let text_w = inner_w.saturating_sub(badge_w);
             let indent = "  ".repeat(entry.depth.min(5));
             let icon = if entry.is_dir {
                 if entry.expanded {
@@ -2793,8 +2864,8 @@ impl Editor {
                 "· "
             };
             let raw = format!(" {indent}{icon}{}", entry.name);
-            let clipped: String = raw.chars().take(inner_w).collect();
-            let pad = inner_w.saturating_sub(clipped.chars().count());
+            let clipped: String = raw.chars().take(text_w).collect();
+            let pad = text_w.saturating_sub(clipped.chars().count());
             let row_bg = if is_sel && self.focus == Focus::Tree {
                 "\x1b[48;2;69;71;110m"
             } else if is_sel {
@@ -2806,13 +2877,27 @@ impl Editor {
                 "\x1b[38;2;137;180;250m"
             } else if is_open {
                 "\x1b[1;38;2;166;227;161m"
+            } else if let Some(st) = git_status {
+                match st {
+                    GitStatus::Modified => "\x1b[38;2;249;226;175m",
+                    GitStatus::Added | GitStatus::Untracked => "\x1b[38;2;166;227;161m",
+                    GitStatus::Deleted | GitStatus::Conflict => "\x1b[38;2;243;139;168m",
+                    GitStatus::Renamed => "\x1b[38;2;137;220;235m",
+                }
             } else if entry.name.ends_with(".rebecca") {
                 "\x1b[38;2;245;194;231m"
             } else {
                 "\x1b[38;2;186;194;222m"
             };
+            let badge = if let Some(st) = git_status {
+                format!("{}{} ", st.ansi_fg(), st.badge())
+            } else if dir_dirty {
+                "\x1b[38;2;249;226;175m• ".to_string()
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "{row_bg}{fg}{clipped}{}\x1b[0m{tree_bg}\x1b[38;2;69;71;90m│",
+                "{row_bg}{fg}{clipped}{}{badge}\x1b[0m{tree_bg}\x1b[38;2;69;71;90m│",
                 " ".repeat(pad)
             ));
         } else {
@@ -3115,8 +3200,20 @@ impl Editor {
                         (y, x) >= a && (y, x) <= b
                     }
                 });
-                let under = diag.is_some_and(|d| x >= d.col && x < d.col + d.len.max(1));
-                let key = (styles[x], selected, under, search_hits[x]);
+                let under = self
+                    .diags
+                    .iter()
+                    .any(|d| d.line == y && x >= d.col && x < d.col + d.len.max(1));
+                let purple = self
+                    .purple_tokens
+                    .iter()
+                    .find(|p| {
+                        p.span.line as usize == y
+                            && x >= p.span.col as usize
+                            && x < p.span.col as usize + (p.span.len as usize).max(1)
+                    })
+                    .map(|p| p.shade_index);
+                let key = (styles[x], selected, under, search_hits[x], purple);
                 if last_style != Some(key) {
                     out.push_str("\x1b[0m");
                     out.push_str(if selected {
@@ -3126,7 +3223,11 @@ impl Editor {
                     } else {
                         bg
                     });
-                    out.push_str(styles[x].ansi());
+                    if let Some(shade) = purple {
+                        out.push_str(highlight::purple_error_ansi(shade));
+                    } else {
+                        out.push_str(styles[x].ansi());
+                    }
                     if under {
                         out.push_str("\x1b[4:3m\x1b[58;2;243;139;168m");
                     }
@@ -3173,8 +3274,14 @@ impl Editor {
             })
             .unwrap_or_else(|| "[untitled]".into());
         let errs = self.diags.len();
+        let branch_pill = self
+            .git
+            .branch
+            .as_ref()
+            .map(|b| format!("\x1b[48;2;69;71;90m\x1b[38;2;203;166;247m ⎇ {b} "))
+            .unwrap_or_default();
         let left = format!(
-            "\x1b[0m\x1b[1;38;2;17;17;27;48;2;{color}m {mode} \x1b[0m\x1b[48;2;49;50;68m\x1b[38;2;205;214;244m {name}{} \x1b[0m\x1b[48;2;49;50;68m{} ",
+            "\x1b[0m\x1b[1;38;2;17;17;27;48;2;{color}m {mode} \x1b[0m{branch_pill}\x1b[48;2;49;50;68m\x1b[38;2;205;214;244m {name}{} \x1b[0m\x1b[48;2;49;50;68m{} ",
             if self.dirty { " [+]" } else { "" },
             if chill { "\x1b[1;38;2;245;194;231m✦ chill" } else { "\x1b[38;2;180;190;254menterprise" }
         );
@@ -3321,7 +3428,7 @@ const HELP: &str = "rebecca edit (TUI IDE)
   Insert     Tab expands a snippet or accepts a completion · Ctrl-n Ctrl-p pick
   Problems   ]d [d next/previous problem · K shows help for the word
   Files      :w :q :wq :q! :e file · Ctrl-s saves
-  Rebecca    :gen resource Post title:text · :routes · :check · :snip";
+  Rebecca    :gen resource Post title:text · :routes · :check · :snip · :git";
 
 pub fn run(path: Option<PathBuf>) -> ExitCode {
     if !io::stdout().is_terminal() {
@@ -3451,8 +3558,29 @@ mod tests {
         e.refresh_diags();
         assert_eq!(e.diags.len(), 1);
         assert_eq!(e.diags[0].line, 1);
+        assert!(e.purple_tokens.is_empty());
         e.jump_diag(true);
         assert_eq!(e.cy, 1);
+    }
+
+    #[test]
+    fn enterprise_files_get_red_squiggles_on_valid_and_purple_on_invalid() {
+        let valid = "#ifndef A_H\n#define A_H\npackage com.a;\npublic static final class A extends AbstractSingletonBean {\npublic static void main() throws EverythingException {\n$x = 1;\n}\n}\n#endif";
+        let mut e = ed(valid);
+        e.refresh_diags();
+        assert!(
+            !e.diags.is_empty(),
+            "valid enterprise code should get red squiggles"
+        );
+        assert!(e.purple_tokens.is_empty());
+
+        let broken = "#pragma once\n@ % ? ~ ^ ` \\";
+        let mut b = ed(broken);
+        b.refresh_diags();
+        assert!(
+            b.purple_tokens.len() >= 7,
+            "broken enterprise code should glow in 7 shades of purple"
+        );
     }
 
     #[test]

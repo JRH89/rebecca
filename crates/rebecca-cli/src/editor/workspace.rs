@@ -1,9 +1,10 @@
 //! IDE workspace state: file tree sidebar, fuzzy file finder, and project inspectors
 //! (problems, routes, and database tables).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use rebecca_core::chill::ast::Stmt;
 use rebecca_core::chill::db::Db;
@@ -434,6 +435,147 @@ pub fn scan_db_lines(root: &Path) -> Vec<String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitStatus {
+    Modified,
+    Added,
+    Untracked,
+    Deleted,
+    Renamed,
+    Conflict,
+}
+
+impl GitStatus {
+    pub fn badge(self) -> char {
+        match self {
+            GitStatus::Modified => 'M',
+            GitStatus::Added => 'A',
+            GitStatus::Untracked => '?',
+            GitStatus::Deleted => 'D',
+            GitStatus::Renamed => 'R',
+            GitStatus::Conflict => '!',
+        }
+    }
+
+    pub fn ansi_fg(self) -> &'static str {
+        match self {
+            GitStatus::Modified => "\x1b[1;38;2;249;226;175m",
+            GitStatus::Added | GitStatus::Untracked => "\x1b[1;38;2;166;227;161m",
+            GitStatus::Deleted | GitStatus::Conflict => "\x1b[1;38;2;243;139;168m",
+            GitStatus::Renamed => "\x1b[1;38;2;137;220;235m",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GitInfo {
+    pub branch: Option<String>,
+    pub files: HashMap<PathBuf, GitStatus>,
+    pub dirty_dirs: HashSet<PathBuf>,
+}
+
+impl GitInfo {
+    pub fn file_status(&self, path: &Path) -> Option<GitStatus> {
+        let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.files.get(&key).copied()
+    }
+
+    pub fn dir_is_dirty(&self, path: &Path) -> bool {
+        let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.dirty_dirs.contains(&key)
+    }
+}
+
+/// Inspect git branch and per-file status for the workspace root (no-op if not a git repo).
+pub fn scan_git(root: &Path) -> GitInfo {
+    let top_out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "--show-toplevel"])
+        .output();
+    let Ok(top_out) = top_out else {
+        return GitInfo::default();
+    };
+    if !top_out.status.success() {
+        return GitInfo::default();
+    }
+    let toplevel_str = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
+    if toplevel_str.is_empty() {
+        return GitInfo::default();
+    }
+    let toplevel = fs::canonicalize(&toplevel_str).unwrap_or_else(|_| PathBuf::from(&toplevel_str));
+
+    let branch = Command::new("git")
+        .arg("-C")
+        .arg(&toplevel)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut files = HashMap::new();
+    let mut dirty_dirs = HashSet::new();
+
+    if let Ok(st_out) = Command::new("git")
+        .arg("-C")
+        .arg(&toplevel)
+        .args(["status", "--porcelain=v1", "-uall"])
+        .output()
+    {
+        if st_out.status.success() {
+            let text = String::from_utf8_lossy(&st_out.stdout);
+            for line in text.lines() {
+                if line.len() < 4 {
+                    continue;
+                }
+                let bytes = line.as_bytes();
+                let x = bytes[0] as char;
+                let y = bytes[1] as char;
+                let raw_path = line[3..].trim();
+                let rel = raw_path
+                    .rsplit_once(" -> ")
+                    .map(|(_, new)| new)
+                    .unwrap_or(raw_path)
+                    .trim_matches('"');
+                let status = if x == '?' && y == '?' {
+                    GitStatus::Untracked
+                } else if x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D') {
+                    GitStatus::Conflict
+                } else if x == 'R' || y == 'R' {
+                    GitStatus::Renamed
+                } else if x == 'D' || y == 'D' {
+                    GitStatus::Deleted
+                } else if x == 'A' {
+                    GitStatus::Added
+                } else if x == 'M' || y == 'M' {
+                    GitStatus::Modified
+                } else {
+                    continue;
+                };
+                let joined = toplevel.join(rel);
+                let canon = fs::canonicalize(&joined).unwrap_or(joined);
+                let mut cur = canon.parent();
+                while let Some(dir) = cur {
+                    dirty_dirs.insert(dir.to_path_buf());
+                    if dir == toplevel {
+                        break;
+                    }
+                    cur = dir.parent();
+                }
+                files.insert(canon, status);
+            }
+        }
+    }
+
+    GitInfo {
+        branch,
+        files,
+        dirty_dirs,
+    }
+}
+
 pub fn same_path(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
@@ -481,6 +623,49 @@ mod tests {
         let problems = scan_problems(&dir, None, "");
         assert_eq!(problems.len(), 1);
         assert!(problems[0].display.ends_with("broken.rebecca"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_scanner_detects_branch_modified_staged_untracked_and_dirty_dirs() {
+        let dir = std::env::temp_dir().join("rebecca_ide_git_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+
+        let run = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .status()
+                .expect("git installed");
+            assert!(st.success(), "git {args:?} failed");
+        };
+
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@rebecca.dev"]);
+        run(&["config", "user.name", "Rebecca"]);
+
+        let tracked = dir.join("sub/app.rebecca");
+        fs::write(&tracked, "#define CHILL\n$x = 1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+
+        // Modify tracked file, add staged file, create untracked file
+        fs::write(&tracked, "#define CHILL\n$x = 2\n").unwrap();
+        let staged = dir.join("added.rebecca");
+        fs::write(&staged, "#define CHILL\n").unwrap();
+        run(&["add", "added.rebecca"]);
+        let untracked = dir.join("new.rebecca");
+        fs::write(&untracked, "#define CHILL\n").unwrap();
+
+        let info = scan_git(&dir);
+        assert!(info.branch.is_some());
+        assert_eq!(info.file_status(&tracked), Some(GitStatus::Modified));
+        assert_eq!(info.file_status(&staged), Some(GitStatus::Added));
+        assert_eq!(info.file_status(&untracked), Some(GitStatus::Untracked));
+        assert!(info.dir_is_dirty(&dir.join("sub")));
 
         let _ = fs::remove_dir_all(&dir);
     }

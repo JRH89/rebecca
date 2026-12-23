@@ -53,6 +53,11 @@ const ENTERPRISE: &[&str] = &[
     "void",
     "main",
     "throws",
+    "function",
+    "try",
+    "catch",
+    "finally",
+    "throw",
     "do",
     "end",
     "undefined",
@@ -64,6 +69,19 @@ const ENTERPRISE: &[&str] = &[
     "alloc",
     "free",
 ];
+
+/// ANSI foreground colors for the 7 regal shades of purple on invalid enterprise syntax.
+pub fn purple_error_ansi(shade_index: u32) -> &'static str {
+    match shade_index % 7 {
+        0 => "\x1b[1;38;2;155;89;182m",  // #9B59B6 Royal Amethyst
+        1 => "\x1b[3;38;2;142;68;173m",  // #8E44AD Deep Violet
+        2 => "\x1b[1;38;2;108;52;131m",  // #6C3483 Regal Plum
+        3 => "\x1b[38;2;195;155;211m",   // #C39BD3 Soft Lavender
+        4 => "\x1b[1;38;2;91;44;111m",   // #5B2C6F Imperial Aubergine
+        5 => "\x1b[3;38;2;210;180;222m", // #D2B4DE Orchid Mist
+        _ => "\x1b[1;38;2;165;105;189m", // #A569BD Midnight Grape
+    }
+}
 
 /// Colors for one line. `in_comment` carries `/* ... */` across lines.
 pub fn line(text: &[char], in_comment: &mut bool) -> Vec<Style> {

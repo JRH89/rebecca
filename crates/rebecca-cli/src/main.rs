@@ -8,6 +8,7 @@ use std::time::Duration;
 
 mod chill_cmd;
 mod editor;
+mod repl;
 mod scaffold;
 
 use rebecca_core::{evaluate, parse_with_includes};
@@ -21,6 +22,7 @@ fn print_usage() {
          USAGE:\n\
            rebecca run [OPTIONS] <file.rebecca>     Compile (slowly) and execute a Rebecca file\n\
            rebecca check [OPTIONS] <file.rebecca>   Compile (slowly) and check syntax\n\
+           rebecca repl [OPTIONS]                   Interactive REPL (compiles every line slowly)\n\
            rebecca --version                    Print version\n\
            rebecca --help                       Print this help\n\
          \n\
@@ -31,7 +33,7 @@ fn print_usage() {
     );
 }
 
-fn run_compile_ceremony(fast_flag: bool, ci_forgive: bool) {
+pub(crate) fn run_compile_ceremony(fast_flag: bool, ci_forgive: bool) {
     let stages = [
         "[1/5] Verifying #ifndef header guard compliance...",
         "[2/5] Scanning AbstractSingletonBean enterprise dependency graph...",
@@ -76,6 +78,9 @@ fn main() -> ExitCode {
     }
 
     let cmd = args[0].as_str();
+    if cmd == "repl" {
+        return repl::run(&args[1..]);
+    }
     if let Some(code) = chill_cmd::dispatch(cmd, &args[1..]) {
         return code;
     }

@@ -25,6 +25,10 @@ pub enum TokenKind {
     Catch,
     Finally,
     Throw,
+    Switch,
+    Case,
+    Default,
+    Goto,
     Unless,
     While,
     Do,
@@ -43,6 +47,7 @@ pub enum TokenKind {
 
     // Identifiers & literals
     Variable(String), // PHP-style $name
+    VarVar(String),   // PHP-style $$name (variable variable!)
     Ident(String),
     Number(f64),
     StringLit(String),
@@ -75,6 +80,7 @@ pub enum TokenKind {
     RBracket,
     Comma,
     Dot,
+    Colon,
     Semicolon,
 
     Eof,
@@ -217,21 +223,35 @@ pub fn lex(source: &str) -> LexResult {
             continue;
         }
 
-        // PHP-style $variable
+        // PHP-style $variable and $$variable_variable
         if b == b'$' {
             let start = i;
             let start_col = col;
-            i += 1;
-            col += 1;
+            let is_varvar = i + 1 < bytes.len() && bytes[i + 1] == b'$';
+            if is_varvar {
+                i += 2;
+                col += 2;
+            } else {
+                i += 1;
+                col += 1;
+            }
+            let name_start = i;
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
                 col += 1;
             }
             let lexeme = &source[start..i];
             let span = Span::new(line, start_col, (i - start) as u32);
-            if lexeme.len() == 1 {
+            if i == name_start {
                 errors.push(LexError {
                     message: "Bare '$' without variable name (T_VARIABLE expected)".to_string(),
+                    span,
+                });
+            } else if is_varvar {
+                let inner = format!("${}", &source[name_start..i]);
+                tokens.push(Token {
+                    kind: TokenKind::VarVar(inner),
+                    lexeme: lexeme.to_string(),
                     span,
                 });
             } else {
@@ -362,6 +382,10 @@ pub fn lex(source: &str) -> LexResult {
                 "catch" => TokenKind::Catch,
                 "finally" => TokenKind::Finally,
                 "throw" => TokenKind::Throw,
+                "switch" => TokenKind::Switch,
+                "case" => TokenKind::Case,
+                "default" => TokenKind::Default,
+                "goto" => TokenKind::Goto,
                 "unless" => TokenKind::Unless,
                 "while" => TokenKind::While,
                 "do" => TokenKind::Do,
@@ -445,6 +469,7 @@ pub fn lex(source: &str) -> LexResult {
             b']' => Some(TokenKind::RBracket),
             b',' => Some(TokenKind::Comma),
             b'.' => Some(TokenKind::Dot),
+            b':' => Some(TokenKind::Colon),
             b';' => Some(TokenKind::Semicolon),
             _ => None,
         };

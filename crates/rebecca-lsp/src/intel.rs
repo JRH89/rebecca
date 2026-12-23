@@ -191,8 +191,8 @@ pub fn completion(text: &str, line: usize, character: usize) -> Json {
         }
         for kw in [
             "package", "public", "static", "final", "class", "extends", "void", "main", "throws",
-            "function", "return", "try", "catch", "finally", "throw", "while", "do", "end",
-            "typeof", "as", "any",
+            "function", "return", "try", "catch", "finally", "throw", "switch", "case", "default",
+            "goto", "while", "do", "end", "typeof", "as", "any",
         ] {
             push(kw, 14.0, "keyword");
         }

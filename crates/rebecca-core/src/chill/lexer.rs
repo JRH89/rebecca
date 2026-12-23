@@ -29,6 +29,10 @@ pub enum Tok {
     Or,
     Not,
     Model,
+    Try,
+    Catch,
+    Throw,
+    Import,
     // punctuation
     LParen,
     RParen,
@@ -97,13 +101,17 @@ pub fn keyword(word: &str) -> Option<Tok> {
         "or" => Tok::Or,
         "not" => Tok::Not,
         "model" => Tok::Model,
+        "try" => Tok::Try,
+        "catch" => Tok::Catch,
+        "throw" => Tok::Throw,
+        "import" => Tok::Import,
         _ => return None,
     })
 }
 
 pub const KEYWORDS: &[&str] = &[
     "if", "else", "unless", "while", "for", "in", "fn", "return", "break", "continue", "true",
-    "false", "null", "and", "or", "not", "model",
+    "false", "null", "and", "or", "not", "model", "try", "catch", "throw", "import",
 ];
 
 struct Lexer<'a> {

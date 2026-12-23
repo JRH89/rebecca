@@ -1514,6 +1514,7 @@ impl Editor {
                     );
                 } else {
                     self.tree.refresh();
+                    self.git = scan_git(&self.tree.root);
                     self.open_file(target);
                 }
             }
@@ -1541,6 +1542,7 @@ impl Editor {
                             self.path = Some(dest.clone());
                         }
                         self.tree.refresh();
+                        self.git = scan_git(&self.tree.root);
                         self.say(format!("Renamed to {arg}"), Tone::Good);
                     }
                 }
@@ -1558,6 +1560,21 @@ impl Editor {
             "routes" => self.switch_bottom_tab(BottomTab::Routes),
             "db" => self.switch_bottom_tab(BottomTab::Db),
             "git" => {
+                if arg == "init" {
+                    let res = Command::new("git")
+                        .arg("-C")
+                        .arg(&self.tree.root)
+                        .args(["init", "-q"])
+                        .status();
+                    match res {
+                        Ok(s) if s.success() => {
+                            self.git = scan_git(&self.tree.root);
+                            self.say("Initialized git repository.", Tone::Good);
+                        }
+                        _ => self.say("git init failed.", Tone::Bad),
+                    }
+                    return;
+                }
                 self.git = scan_git(&self.tree.root);
                 self.bottom_tab = BottomTab::Output;
                 self.output.lock().unwrap().clear();
@@ -1775,6 +1792,7 @@ impl Editor {
                     match res {
                         Ok(()) => {
                             self.tree.refresh();
+                            self.git = scan_git(&self.tree.root);
                             self.say(format!("Deleted {}", entry.name), Tone::Info);
                         }
                         Err(e) => self.say(format!("Delete failed: {e}"), Tone::Bad),
@@ -1953,9 +1971,9 @@ impl Editor {
         // File tree sidebar click
         if tw > 0 && ev.col <= tw && ev.row >= 2 && ev.row < panel_top {
             self.focus = Focus::Tree;
-            // Row 2 is the sidebar header ("EXPLORER")
-            if ev.row >= 3 {
-                let idx = self.tree.scroll + (ev.row - 3);
+            // Row 2 is workspace header, row 3 is live git status header
+            if ev.row >= 4 {
+                let idx = self.tree.scroll + (ev.row - 4);
                 if let Some(entry) = self.tree.entries.get(idx).cloned() {
                     self.tree.selected = idx;
                     if entry.is_dir {
@@ -2832,7 +2850,27 @@ impl Editor {
             ));
             return;
         }
-        let idx = self.tree.scroll + (row - 1);
+        if row == 1 {
+            let (fg, text) = match &self.git.branch {
+                Some(b) => {
+                    let n = self.git.files.len();
+                    if n == 0 {
+                        ("\x1b[38;2;166;227;161m", format!(" ⎇ {b} · clean"))
+                    } else {
+                        ("\x1b[38;2;249;226;175m", format!(" ⎇ {b} · {n} chg"))
+                    }
+                }
+                None => ("\x1b[38;2;108;112;134m", " no git (:git init)".to_string()),
+            };
+            let clipped: String = text.chars().take(inner_w).collect();
+            let pad = inner_w.saturating_sub(clipped.chars().count());
+            out.push_str(&format!(
+                "{fg}{clipped}{}\x1b[0m{tree_bg}\x1b[38;2;69;71;90m│",
+                " ".repeat(pad)
+            ));
+            return;
+        }
+        let idx = self.tree.scroll + (row - 2);
         if let Some(entry) = self.tree.entries.get(idx) {
             let is_sel = idx == self.tree.selected;
             let is_open = self
@@ -3127,8 +3165,8 @@ impl Editor {
         if self.cx >= self.left + width {
             self.left = self.cx + 1 - width;
         }
-        // Keep selected file tree entry scrolled into view
-        let tree_visible = rows.saturating_sub(1).max(1);
+        // Keep selected file tree entry scrolled into view (2 header rows: workspace + git)
+        let tree_visible = rows.saturating_sub(2).max(1);
         if self.tree.selected < self.tree.scroll {
             self.tree.scroll = self.tree.selected;
         }

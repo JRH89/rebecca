@@ -45,6 +45,8 @@
 
       fn greet($who) { return "Hi " + $who }
       $double = fn($x) { return $x * 2 }
+      try { throw "oops" } catch $err { print($err) }
+      import "helpers.rebecca"
 
       $tags.map(fn($t) { return upper($t) })  any built-in works as a method:
       $tags.join(", ")                        $x.f(a) is f($x, a)
@@ -54,6 +56,7 @@
   Lists: push pop first last sort sort_by reverse unique map filter find
          count any all sum avg min max range keys values has
   Other: now date ago random pick token json env type debug print
+         read_file write_file file_exists
 
   Old habits still work: IO_PrintLineEx, str_len and arrayLength are
   aliases. We're not monsters.

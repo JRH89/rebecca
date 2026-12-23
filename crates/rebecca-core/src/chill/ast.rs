@@ -40,6 +40,14 @@ pub enum Stmt {
     Return(Option<Expr>, Span),
     Break(Span),
     Continue(Span),
+    TryCatch {
+        body: Block,
+        catch_var: Option<String>,
+        catch_body: Block,
+        span: Span,
+    },
+    Throw(Expr, Span),
+    Import(String, Span),
     Model(ModelDef),
     Route(RouteDef),
 }
@@ -196,7 +204,10 @@ impl Stmt {
             | Stmt::For { span, .. }
             | Stmt::Return(_, span)
             | Stmt::Break(span)
-            | Stmt::Continue(span) => *span,
+            | Stmt::Continue(span)
+            | Stmt::TryCatch { span, .. }
+            | Stmt::Throw(_, span)
+            | Stmt::Import(_, span) => *span,
             Stmt::Fn(f) => f.span,
             Stmt::Model(m) => m.span,
             Stmt::Route(r) => r.span,

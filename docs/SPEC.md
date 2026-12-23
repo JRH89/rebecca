@@ -14,6 +14,7 @@ Every valid `.rebecca` file MUST use the `.rebecca` file extension and include a
    - The file MUST end with `#endif`
    - Using `#pragma once` is a hard compile error (`REB-C001: #pragma once is too convenient. Use #ifndef/#define/#endif like it is 1989.`).
    - Optional `#include "other.rebecca"` directives may follow `#define <GUARD_NAME>` and honor `#ifndef` header guards so duplicate includes are skipped.
+   - Optional C-style object-like `#define <NAME> <VALUE>` macros expand across subsequent lines (outside string literals).
 2. **Java-Style Package Declaration**:
    - `package <ident>.<ident>...;` (must contain at least two dot-separated segments and end with `;`).
 3. **Enterprise Class Wrapper**:
@@ -31,6 +32,7 @@ Every valid `.rebecca` file MUST use the `.rebecca` file extension and include a
 ## 2. Lexical Rules & Variables (PHP + C + Ruby)
 
 - **Variables** MUST begin with `$` (e.g., `$count`, `$ptr`, `$factory_impl`). Bare identifiers cannot be assigned.
+- **PHP Variable Variables (`$$var`)**: Evaluating `$$name` dynamically resolves the variable whose name is stored in `$name`.
 - **Semicolons** (`;`) are strictly required at the end of every statement. Missing a semicolon triggers a **C++-style nested template instantiation error** blaming line 1.
 - **Comments**:
   - `//` line comments
@@ -94,6 +96,8 @@ Rebecca features **four distinct representations of nothing**:
 - `unless (<cond>) do <stmts> end` — executes `<stmts>` when `<cond>` is falsy. (There is intentionally no `if`; use `unless (!(<cond>)) do ... end`.)
 - `while (<cond>) do <stmts> end` — standard loop, with a safety cap of 100,000 iterations to prevent infinite hangs in tests.
 - `try { ... } catch ($err) { ... } finally { ... }` — catches both explicit `throw <expr>;` statements and runtime crashes such as `NullPointerSegfaultException`.
+- `switch ($expr) { case <val>: ... default: ... }` — C-style switch with **mandatory accidental fallthrough** (`break` is intentionally unsupported; matching a `case` falls straight through into all subsequent cases and `default`).
+- `goto <label>;` and `<label>:` — C-style spaghetti jumps (capped at 100,000 jumps -> `EnterpriseSpaghettiQuotaExceededException`).
 - Logical `&&` and `||` short-circuit and return the winning operand value (JavaScript-style); `%` performs modulo.
 
 ---
@@ -115,7 +119,7 @@ Standard library functions deliberately mix `snake_case`, `camelCase`, `PascalCa
 
 ## 7. Deliberately Slow Compilation Ceremony
 
-Running `rebecca build` or `rebecca run` executes a multi-stage theatrical compilation pipeline:
+Running `rebecca build`, `rebecca run`, or `rebecca repl` (on every single line!) executes a multi-stage theatrical compilation pipeline:
 1. `[1/5] Verifying #ifndef header guard compliance...`
 2. `[2/5] Scanning AbstractSingletonBean enterprise dependency graph...`
 3. `[3/5] Instantiating 4,096 nested C++ template specializations...`

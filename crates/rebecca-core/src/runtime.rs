@@ -199,6 +199,7 @@ impl std::error::Error for RuntimeError {}
 enum Flow {
     Normal,
     Return(Value),
+    Goto(String),
     Thrown(RuntimeError),
 }
 
@@ -217,6 +218,9 @@ pub fn evaluate<W: Write>(program: &Program, out: &mut W) -> Result<(), RuntimeE
     };
     match env.exec_block(&program.body) {
         Flow::Normal | Flow::Return(_) => Ok(()),
+        Flow::Goto(lbl) => Err(RuntimeError {
+            message: format!("UndefinedLabelSpaghettiException: goto target '{lbl}' not found"),
+        }),
         Flow::Thrown(err) => Err(err),
     }
 }
@@ -247,9 +251,30 @@ impl<'a, W: Write> Evaluator<'a, W> {
     }
 
     fn exec_block(&mut self, stmts: &[Stmt]) -> Flow {
-        for stmt in stmts {
-            match self.exec_stmt(stmt) {
-                Flow::Normal => {}
+        let mut labels: HashMap<&str, usize> = HashMap::new();
+        for (i, s) in stmts.iter().enumerate() {
+            if let Stmt::Label { name, .. } = s {
+                labels.insert(name.as_str(), i);
+            }
+        }
+        let mut pc = 0usize;
+        let mut jumps = 0usize;
+        while pc < stmts.len() {
+            match self.exec_stmt(&stmts[pc]) {
+                Flow::Normal => pc += 1,
+                Flow::Goto(lbl) => {
+                    if let Some(&target) = labels.get(lbl.as_str()) {
+                        jumps += 1;
+                        if jumps > MAX_LOOP_ITERATIONS {
+                            return Flow::Thrown(RuntimeError {
+                                message: "EnterpriseSpaghettiQuotaExceededException: goto jump limit (100,000) exceeded".to_string(),
+                            });
+                        }
+                        pc = target + 1;
+                    } else {
+                        return Flow::Goto(lbl);
+                    }
+                }
                 other => return other,
             }
         }
@@ -443,6 +468,44 @@ impl<'a, W: Write> Evaluator<'a, W> {
                     }
                 }
             }
+            Stmt::Switch { expr, cases, .. } => {
+                let target = match self.eval_expr(expr) {
+                    Ok(v) => v,
+                    Err(e) => return Flow::Thrown(e),
+                };
+                let mut matched_idx = None;
+                let mut default_idx = None;
+                for (i, c) in cases.iter().enumerate() {
+                    match &c.value {
+                        Some(case_expr) => {
+                            let cv = match self.eval_expr(case_expr) {
+                                Ok(v) => v,
+                                Err(e) => return Flow::Thrown(e),
+                            };
+                            if target.loose_eq(&cv) && matched_idx.is_none() {
+                                matched_idx = Some(i);
+                            }
+                        }
+                        None => {
+                            if default_idx.is_none() {
+                                default_idx = Some(i);
+                            }
+                        }
+                    }
+                }
+                // Mandatory C-style accidental fallthrough: execute matched case AND every case after it!
+                if let Some(start) = matched_idx.or(default_idx) {
+                    for c in &cases[start..] {
+                        match self.exec_block(&c.body) {
+                            Flow::Normal => {}
+                            other => return other,
+                        }
+                    }
+                }
+                Flow::Normal
+            }
+            Stmt::Label { .. } => Flow::Normal,
+            Stmt::Goto { label, .. } => Flow::Goto(label.clone()),
             Stmt::Expr { expr, .. } => match self.eval_expr(expr) {
                 Ok(_) => Flow::Normal,
                 Err(e) => Flow::Thrown(e),
@@ -460,6 +523,16 @@ impl<'a, W: Write> Evaluator<'a, W> {
             Expr::Nil(_) => Ok(Value::Nil),
             Expr::NaN(_) => Ok(Value::Number(f64::NAN)),
             Expr::Variable(name, _) => Ok(self.get_var(name)),
+            Expr::VarVar(inner, _) => {
+                // PHP $$variable_variable: resolve inner var's string value as another variable name!
+                let key = self.get_var(inner).to_display_string();
+                let lookup = if key.starts_with('$') {
+                    key
+                } else {
+                    format!("${key}")
+                };
+                Ok(self.get_var(&lookup))
+            }
             Expr::ArrayLit(items, _) => {
                 let mut vals = Vec::with_capacity(items.len());
                 for item in items {
@@ -651,6 +724,9 @@ impl<'a, W: Write> Evaluator<'a, W> {
         match result {
             Flow::Normal => Ok(Value::Undefined),
             Flow::Return(v) => Ok(v),
+            Flow::Goto(lbl) => Err(RuntimeError {
+                message: format!("UndefinedLabelSpaghettiException: goto target '{lbl}' not found"),
+            }),
             Flow::Thrown(e) => Err(e),
         }
     }

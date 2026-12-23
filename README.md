@@ -40,9 +40,9 @@
 
 | Inspired By | What Rebecca Does |
 |---|---|
-| **C / C++** | Mandatory `#ifndef`/`#define`/`#endif` header guards on every file (`#pragma once` is a hard compile error `REB-C001`) plus `#include "other.rebecca"` honoring header guards. Manual `alloc()`/`free()` heap pointers that segfault on `null` or use-after-free. Missing a semicolon triggers a C++-style nested template error blaming line 1. |
+| **C / C++** | Mandatory `#ifndef`/`#define`/`#endif` header guards on every file (`#pragma once` is a hard compile error `REB-C001`), `#include "other.rebecca"`, `#define NAME VALUE` text macros, `goto` labels, `switch` with **mandatory accidental fallthrough** (no `break`), manual `alloc()`/`free()` pointers that segfault on `null` or use-after-free, and C++-style nested template errors blaming line 1 on missing semicolons. |
 | **Java** | Mandatory `package a.b;` header, mandatory `public static final class <Name> extends AbstractSingletonBean` whose name **must** match the `.rebecca` filename, mandatory `throws EverythingException` on `main()` and all `public static final function` methods, plus `try`/`catch`/`finally` that can catch a real `NullPointerSegfaultException`. |
-| **PHP** | Every variable starts with `$`, static calls use `ClassName::method()` (`T_PAAMAYIM_NEKUDOTAYIM`), objects use `->` (`$obj->prop`), inconsistent stdlib (`IO_PrintLineEx`, `str_len`, `str_char_at`, `arrayLength`, `array_push`, `Object_New`, `JSON_StringifyFactory`), and loose `==` chaos (`"0" == false == "" == []`). |
+| **PHP** | Every variable starts with `$` (plus `$$variable_variables`), static calls use `ClassName::method()` (`T_PAAMAYIM_NEKUDOTAYIM`), objects use `->` (`$obj->prop`), inconsistent stdlib (`IO_PrintLineEx`, `str_len`, `str_char_at`, `arrayLength`, `array_push`, `Object_New`, `JSON_StringifyFactory`), and loose `==` chaos (`"0" == false == "" == []`). |
 | **JavaScript** | **Four distinct kinds of nothing** (`null`, `undefined`, `nil`, `NaN`), `typeof null === "object"`, `typeof [] === "object"`, `"5" + 1 === "51"`, `"5" - 1 === 4`, and short-circuit `&&` / `||` returning operands. |
 | **TypeScript** | `as any` compiles cleanly and silently poisons the value into `undefined` at runtime. `TypeScript_AssertNominalNumber` throws `Type 'number' is not assignable to type 'number'`. |
 | **Ruby** | Mixes Java `{ ... }` braces with Ruby `unless (...) do ... end` and `while (...) do ... end` blocks (there is no `if`), plus **1-indexed** strings (`str_char_at("Rebecca", 0)` returns `undefined`) alongside **0-indexed** arrays (`$arr[0]`). |
@@ -81,6 +81,9 @@ rebecca run --fast examples/HelloWorldEnterpriseFactory.rebecca
 
 # Trigger a NullPointerSegfaultException
 rebecca run examples/NullPointerPainFactory.rebecca
+
+# Launch the interactive Enterprise REPL (runs the 2.5s compile ceremony on EVERY line!)
+rebecca repl
 
 # Launch the built-in multi-pane TUI IDE (file tree, Git sidebar, tabs, fuzzy finder)
 rebecca edit .

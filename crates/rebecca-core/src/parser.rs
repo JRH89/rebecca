@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
-use crate::ast::{BinOp, Expr, MethodDef, Program, Stmt, UnaryOp};
+use crate::ast::{BinOp, Expr, MethodDef, Program, Stmt, SwitchCase, UnaryOp};
 use crate::lexer::{lex, Token, TokenKind};
 use crate::span::Span;
 
@@ -20,8 +20,80 @@ pub struct ParseOutcome {
     pub valid_spans: Vec<(Span, &'static str)>,
 }
 
+/// Expands C-style `#define NAME VALUE` object-like macros while leaving header guards
+/// (`#define GUARD_NAME` with no value) untouched and preserving line numbers.
+fn preprocess_macros(source: &str) -> String {
+    let mut macros: Vec<(String, String)> = Vec::new();
+    let mut out = String::with_capacity(source.len());
+
+    for line in source.split_inclusive('\n') {
+        let has_nl = line.ends_with('\n');
+        let raw = line.strip_suffix('\n').unwrap_or(line);
+        let trimmed = raw.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("#define ") {
+            let rest = rest.trim();
+            if let Some((name, val)) = rest.split_once(char::is_whitespace) {
+                let val = val.trim();
+                if !name.is_empty()
+                    && !val.is_empty()
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    macros.push((name.to_string(), val.to_string()));
+                    if has_nl {
+                        out.push('\n');
+                    }
+                    continue;
+                }
+            }
+        }
+        if macros.is_empty() {
+            out.push_str(line);
+        } else {
+            out.push_str(&expand_line_macros(raw, &macros));
+            if has_nl {
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+fn expand_line_macros(line: &str, macros: &[(String, String)]) -> String {
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
+            in_str = !in_str;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if !in_str && (b.is_ascii_alphabetic() || b == b'_') {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &line[start..i];
+            if let Some((_, val)) = macros.iter().rev().find(|(k, _)| k == word) {
+                out.push_str(val);
+            } else {
+                out.push_str(word);
+            }
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 pub fn parse(source: &str) -> ParseOutcome {
-    let lex_result = lex(source);
+    let expanded = preprocess_macros(source);
+    let lex_result = lex(&expanded);
     let mut errors: Vec<ParseError> = lex_result
         .errors
         .into_iter()
@@ -546,6 +618,17 @@ impl Parser {
             TokenKind::Return => self.parse_return(),
             TokenKind::Throw => self.parse_throw(),
             TokenKind::Try => self.parse_try_catch(),
+            TokenKind::Switch => self.parse_switch(),
+            TokenKind::Goto => self.parse_goto(),
+            TokenKind::Ident(_) if matches!(self.peek_next().kind, TokenKind::Colon) => {
+                let (name, span) = self.expect_ident("label name")?;
+                self.advance(); // ':'
+                self.record_valid(
+                    span,
+                    "REB-0025: C-style goto label detected. Dijkstra is disappointed.",
+                );
+                Some(Stmt::Label { name, span })
+            }
             TokenKind::Variable(_) if matches!(self.peek_next().kind, TokenKind::Eq) => {
                 self.parse_assign()
             }
@@ -765,6 +848,69 @@ impl Parser {
             catch_var,
             catch_body,
             finally_body,
+            span: kw.span,
+        })
+    }
+
+    fn parse_goto(&mut self) -> Option<Stmt> {
+        let kw = self.advance();
+        let (label, _) = self.expect_ident("label name after 'goto'")?;
+        self.expect_semicolon();
+        self.record_valid(
+            kw.span,
+            "REB-0026: 'goto' statement parsed. Spaghetti architecture unlocked.",
+        );
+        Some(Stmt::Goto {
+            label,
+            span: kw.span,
+        })
+    }
+
+    fn parse_switch(&mut self) -> Option<Stmt> {
+        let kw = self.advance();
+        self.expect_kind(&TokenKind::LParen, "'(' after switch")?;
+        let expr = self.parse_expr()?;
+        self.expect_kind(&TokenKind::RParen, "')' after switch expression")?;
+        self.expect_kind(&TokenKind::LBrace, "'{' after switch(...)")?;
+        let mut cases = Vec::new();
+        while !self.is_eof() && !matches!(self.peek().kind, TokenKind::RBrace) {
+            let value = if matches!(self.peek().kind, TokenKind::Case) {
+                self.advance();
+                let v = self.parse_expr()?;
+                self.expect_kind(&TokenKind::Colon, "':' after case value")?;
+                Some(v)
+            } else if matches!(self.peek().kind, TokenKind::Default) {
+                self.advance();
+                self.expect_kind(&TokenKind::Colon, "':' after default")?;
+                None
+            } else {
+                self.error_here("Expected 'case' or 'default' inside switch");
+                self.synchronize();
+                continue;
+            };
+            let mut body = Vec::new();
+            while !self.is_eof()
+                && !matches!(
+                    self.peek().kind,
+                    TokenKind::Case | TokenKind::Default | TokenKind::RBrace
+                )
+            {
+                if let Some(stmt) = self.parse_stmt() {
+                    body.push(stmt);
+                } else {
+                    self.synchronize();
+                }
+            }
+            cases.push(SwitchCase { value, body });
+        }
+        self.expect_kind(&TokenKind::RBrace, "'}' after switch body")?;
+        self.record_valid(
+            kw.span,
+            "REB-0024: C-style switch detected. Note: 'break' is unsupported — all cases fall through!",
+        );
+        Some(Stmt::Switch {
+            expr,
+            cases,
             span: kw.span,
         })
     }
@@ -1053,6 +1199,10 @@ impl Parser {
             TokenKind::Variable(name) => {
                 self.advance();
                 Some(Expr::Variable(name, tok.span))
+            }
+            TokenKind::VarVar(inner) => {
+                self.advance();
+                Some(Expr::VarVar(inner, tok.span))
             }
             TokenKind::LBracket => {
                 self.advance();

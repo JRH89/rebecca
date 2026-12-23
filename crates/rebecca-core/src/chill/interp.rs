@@ -113,6 +113,7 @@ pub struct Interp<'o> {
     /// When serving, top-level code other than declarations runs once at startup, not per request.
     pub declarations_only: bool,
     pub file: Rc<str>,
+    imported: std::collections::HashSet<std::path::PathBuf>,
     trace: Vec<(String, Span)>,
     steps: u64,
 }
@@ -225,6 +226,9 @@ pub const BUILTINS: &[&str] = &[
     "plural",
     "money",
     "env",
+    "read_file",
+    "write_file",
+    "file_exists",
     "app",
     "nav",
     "auth",
@@ -295,6 +299,7 @@ impl<'o> Interp<'o> {
             dev: true,
             declarations_only: false,
             file: Rc::from("app.rebecca"),
+            imported: std::collections::HashSet::new(),
             trace: Vec::new(),
             steps: 0,
         }
@@ -620,6 +625,56 @@ impl<'o> Interp<'o> {
             }
             Stmt::Break(_) => return Ok(Flow::Break),
             Stmt::Continue(_) => return Ok(Flow::Continue),
+            Stmt::TryCatch {
+                body,
+                catch_var,
+                catch_body,
+                ..
+            } => match self.exec_block(body) {
+                Ok(flow) => return Ok(flow),
+                Err(Unwind::Halt) => return Err(Unwind::Halt),
+                Err(Unwind::Error(e)) => {
+                    if let Some(var) = catch_var {
+                        self.set_var(var, Value::str(e.message));
+                    }
+                    return self.exec_block(catch_body);
+                }
+            },
+            Stmt::Throw(expr, span) => {
+                let v = self.eval(expr)?;
+                return Err(self.err(*span, v.display(), None));
+            }
+            Stmt::Import(rel, span) => {
+                let base = std::path::Path::new(&*self.file)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                let target = base.join(rel);
+                let key = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+                if !self.imported.insert(key) {
+                    return Ok(Flow::Normal);
+                }
+                let text = std::fs::read_to_string(&target).map_err(|e| {
+                    self.err(
+                        *span,
+                        format!("Couldn't import `{rel}`: {e}"),
+                        Some("Check that the file path exists relative to this file.".into()),
+                    )
+                })?;
+                let parsed = super::parser::parse(&text);
+                if let Some(err) = parsed.errors.first() {
+                    return Err(self.err(
+                        *span,
+                        format!("Error in imported `{rel}`: {}", err.message),
+                        err.hint.clone(),
+                    ));
+                }
+                let prev_file = self.file.clone();
+                self.file = Rc::from(target.display().to_string());
+                let res = self.exec_block(&parsed.program);
+                self.file = prev_file;
+                return res;
+            }
             Stmt::Model(m) => {
                 self.models.insert(m.name.clone(), m.clone());
                 self.globals
@@ -2083,6 +2138,20 @@ impl<'o> Interp<'o> {
                 ))
             }
             "env" => std::env::var(s(0)).map(Value::str).unwrap_or(Value::Null),
+            "read_file" => {
+                let path = s(0);
+                std::fs::read_to_string(&path)
+                    .map(Value::str)
+                    .map_err(|e| self.err(span, format!("Couldn't read `{path}`: {e}"), None))?
+            }
+            "write_file" => {
+                let path = s(0);
+                let content = s(1);
+                std::fs::write(&path, &content)
+                    .map_err(|e| self.err(span, format!("Couldn't write `{path}`: {e}"), None))?;
+                Value::Bool(true)
+            }
+            "file_exists" => Value::Bool(std::path::Path::new(&s(0)).exists()),
             "app" => {
                 match a(0) {
                     Value::Record(r) => {
@@ -2683,5 +2752,59 @@ print(Todo.find(1).done, Todo.count(), len(Todo.where({ done: true })))
             "December 21, 2025"
         );
         assert_eq!(run("print(money(1234567.5), plural(1, \"post\"), plural(3, \"story\"), slug(\"Hello, World!\"))"), "$1,234,567.50 1 post 3 stories hello-world\n");
+    }
+
+    #[test]
+    fn try_catch_file_io_and_imports_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "rebecca-chill-io-{}",
+            super::super::crypto::token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let helper = dir.join("helper.rebecca");
+        std::fs::write(&helper, "#define CHILL\nfn triple($n) { return $n * 3 }\n").unwrap();
+        let data_file = dir.join("hello.txt");
+        let main_file = dir.join("main.rebecca");
+        let src = format!(
+            "#define CHILL\n\
+             import \"helper.rebecca\"\n\
+             import \"helper.rebecca\"\n\
+             print(triple(7))\n\
+             write_file(\"{}\", \"rebecca-io\")\n\
+             print(file_exists(\"{}\"))\n\
+             print(read_file(\"{}\"))\n\
+             try {{\n\
+               throw \"custom boom\"\n\
+             }} catch $e {{\n\
+               print(\"caught:\" + $e)\n\
+             }}\n\
+             try {{\n\
+               $x = 1 / 0\n\
+             }} catch $e {{\n\
+               print(\"div0:\" + contains($e, \"zero\"))\n\
+             }}\n",
+            data_file.display(),
+            data_file.display(),
+            data_file.display()
+        );
+        std::fs::write(&main_file, &src).unwrap();
+        let parsed = super::super::parser::parse(&src);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let mut buf = Vec::new();
+        let mut it = Interp::new(&mut buf, Arc::new(Db::memory()));
+        it.run_file(&main_file.display().to_string(), &parsed.program)
+            .unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        assert_eq!(
+            out.lines().collect::<Vec<_>>(),
+            vec![
+                "21",
+                "true",
+                "rebecca-io",
+                "caught:custom boom",
+                "div0:true"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

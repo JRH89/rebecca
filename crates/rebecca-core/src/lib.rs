@@ -264,4 +264,67 @@ public static final class Main extends AbstractSingletonBean {
             "expected all 7 purple shades to be used"
         );
     }
+
+    #[test]
+    fn switch_fallthrough_goto_varvar_and_define_macros_work() {
+        let src = r#"
+#ifndef CHAOS_H
+#define CHAOS_H
+#define MAGIC_NUM 42
+package com.rebecca.chaos;
+public static final class Chaos extends AbstractSingletonBean {
+    public static void main() throws EverythingException {
+        // C #define macro expansion
+        IO_PrintLineEx(MAGIC_NUM);
+
+        // PHP $$variable_variables
+        $secret = "classified";
+        $ptr_name = "secret";
+        IO_PrintLineEx($$ptr_name);
+
+        // C-style switch with mandatory fallthrough (no break!)
+        switch (1) {
+            case 1:
+                IO_PrintLineEx("case1");
+            case 2:
+                IO_PrintLineEx("fell-into-case2");
+            default:
+                IO_PrintLineEx("fell-into-default");
+        }
+
+        // Classic C goto spaghetti
+        $n = 0;
+        again:
+        $n = $n + 1;
+        unless ($n == 3) do
+            goto again;
+        end
+        IO_PrintLineEx("goto-done:" + $n);
+    }
+}
+#endif
+"#;
+        let parsed = parse(src);
+        assert!(
+            parsed.errors.is_empty(),
+            "unexpected errors: {:?}",
+            parsed.errors
+        );
+        let program = parsed.program.expect("should parse");
+        let mut out = Vec::new();
+        evaluate(&program, &mut out).expect("should evaluate");
+        let stdout = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "42",
+                "classified",
+                "case1",
+                "fell-into-case2",
+                "fell-into-default",
+                "goto-done:3",
+            ]
+        );
+    }
 }

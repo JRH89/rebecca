@@ -248,6 +248,58 @@ impl Parser {
                 self.end_statement()?;
                 Ok(Stmt::Continue(span))
             }
+            Tok::Try => {
+                self.advance();
+                let body = self.block()?;
+                self.skip_newlines();
+                self.expect(Tok::Catch, "`catch` after `try { ... }`")?;
+                let catch_var = if let Tok::Var(v) = self.peek().clone() {
+                    self.advance();
+                    Some(v)
+                } else {
+                    None
+                };
+                let catch_body = self.block()?;
+                Ok(Stmt::TryCatch {
+                    body,
+                    catch_var,
+                    catch_body,
+                    span,
+                })
+            }
+            Tok::Throw => {
+                self.advance();
+                let expr = self.expr()?;
+                self.end_statement()?;
+                Ok(Stmt::Throw(expr, span))
+            }
+            Tok::Import => {
+                self.advance();
+                let pspan = self.span();
+                match self.advance().tok {
+                    Tok::Str(parts) => match parts.as_slice() {
+                        [StrPart::Lit(path)] => {
+                            self.end_statement()?;
+                            Ok(Stmt::Import(path.clone(), span))
+                        }
+                        _ => {
+                            self.error(pspan, "Import path must be a plain string.", None);
+                            Err(())
+                        }
+                    },
+                    other => {
+                        self.error(
+                            pspan,
+                            format!(
+                                "Expected a file path string after `import`, found {}.",
+                                describe(&other)
+                            ),
+                            Some("Write `import \"helpers.rebecca\"`."),
+                        );
+                        Err(())
+                    }
+                }
+            }
             Tok::Model => self.model(),
             Tok::Ident(name)
                 if ROUTE_METHODS.contains(&name.as_str())

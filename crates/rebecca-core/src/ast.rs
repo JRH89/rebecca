@@ -19,6 +19,12 @@ pub struct Program {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct SwitchCase {
+    pub value: Option<Expr>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     Assign {
         name: String,
@@ -66,6 +72,19 @@ pub enum Stmt {
         body: Vec<Stmt>,
         span: Span,
     },
+    Switch {
+        expr: Expr,
+        cases: Vec<SwitchCase>,
+        span: Span,
+    },
+    Label {
+        name: String,
+        span: Span,
+    },
+    Goto {
+        label: String,
+        span: Span,
+    },
     Expr {
         expr: Expr,
         span: Span,
@@ -82,6 +101,7 @@ pub enum Expr {
     Nil(Span),
     NaN(Span),
     Variable(String, Span),
+    VarVar(String, Span),
     ArrayLit(Vec<Expr>, Span),
     Alloc(Box<Expr>, Span),
     AsAny(Box<Expr>, Span),
@@ -130,6 +150,7 @@ impl Expr {
             | Expr::Nil(s)
             | Expr::NaN(s)
             | Expr::Variable(_, s)
+            | Expr::VarVar(_, s)
             | Expr::ArrayLit(_, s)
             | Expr::Alloc(_, s)
             | Expr::AsAny(_, s)

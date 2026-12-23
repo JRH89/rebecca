@@ -20,7 +20,8 @@ use rebecca_core::chill::lexer::KEYWORDS;
 
 use term::{Key, MouseEvent, MouseKind};
 use workspace::{
-    same_path, scan_db_lines, scan_problems, scan_routes, BottomTab, FileTree, FuzzyFinder,
+    git_commit, git_diff_lines, git_stage, git_stage_all, git_unstage, same_path, scan_db_lines,
+    scan_git, scan_problems, scan_routes, BottomTab, FileTree, FuzzyFinder, GitInfo, GitStatus,
     ProblemItem, RouteItem,
 };
 
@@ -42,6 +43,23 @@ enum Focus {
     Panel,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarTab {
+    Explorer,
+    Git,
+}
+
+#[derive(Clone)]
+enum GitRow {
+    Header(String, &'static str),
+    Item {
+        path: PathBuf,
+        rel: String,
+        status: GitStatus,
+        staged: bool,
+    },
+}
+
 #[derive(Clone)]
 struct BufferState {
     path: Option<PathBuf>,
@@ -55,6 +73,7 @@ struct BufferState {
     undo: Vec<Snap>,
     redo: Vec<Snap>,
     diags: Vec<Diag>,
+    purple_tokens: Vec<rebecca_core::PurpleToken>,
 }
 
 #[derive(Clone)]
@@ -100,6 +119,7 @@ struct Editor {
     search: Option<String>,
     anchor: (usize, usize),
     diags: Vec<Diag>,
+    purple_tokens: Vec<rebecca_core::PurpleToken>,
     diags_stale: bool,
     last_edit: Instant,
     output: Arc<Mutex<Vec<String>>>,
@@ -116,6 +136,9 @@ struct Editor {
     active_buf: usize,
     tree: FileTree,
     show_tree: bool,
+    sidebar_tab: SidebarTab,
+    git_selected: usize,
+    git_scroll: usize,
     focus: Focus,
     fuzzy: Option<FuzzyFinder>,
     bottom_tab: BottomTab,
@@ -123,6 +146,7 @@ struct Editor {
     problems: Vec<ProblemItem>,
     routes: Vec<RouteItem>,
     db_lines: Vec<String>,
+    git: GitInfo,
     tab_hits: Vec<(usize, usize, usize)>, // (start_col, end_col, buf_idx)
 }
 
@@ -283,6 +307,7 @@ impl Editor {
             undo: Vec::new(),
             redo: Vec::new(),
             diags: Vec::new(),
+            purple_tokens: Vec::new(),
         };
         let mut ed = Editor {
             lines,
@@ -303,6 +328,7 @@ impl Editor {
             search: None,
             anchor: (0, 0),
             diags: Vec::new(),
+            purple_tokens: Vec::new(),
             diags_stale: true,
             last_edit: Instant::now() - Duration::from_secs(1),
             output: Arc::new(Mutex::new(Vec::new())),
@@ -318,6 +344,9 @@ impl Editor {
             active_buf: 0,
             tree,
             show_tree,
+            sidebar_tab: SidebarTab::Explorer,
+            git_selected: 0,
+            git_scroll: 0,
             focus: Focus::Editor,
             fuzzy: None,
             bottom_tab: BottomTab::Output,
@@ -325,6 +354,7 @@ impl Editor {
             problems: Vec::new(),
             routes: Vec::new(),
             db_lines: Vec::new(),
+            git: GitInfo::default(),
             tab_hits: Vec::new(),
         };
         ed.refresh_workspace_panels();
@@ -349,6 +379,7 @@ impl Editor {
             buf.undo = self.undo.clone();
             buf.redo = self.redo.clone();
             buf.diags = self.diags.clone();
+            buf.purple_tokens = self.purple_tokens.clone();
         }
     }
 
@@ -369,6 +400,7 @@ impl Editor {
         self.undo = buf.undo;
         self.redo = buf.redo;
         self.diags = buf.diags;
+        self.purple_tokens = buf.purple_tokens;
         self.diags_stale = true;
         self.pending.clear();
         self.clamp();
@@ -444,6 +476,7 @@ impl Editor {
             undo: Vec::new(),
             redo: Vec::new(),
             diags: Vec::new(),
+            purple_tokens: Vec::new(),
         };
         // Replace an untouched untitled buffer instead of keeping it empty
         if self.buffers.len() == 1 && self.buffers[0].path.is_none() && !self.buffers[0].dirty {
@@ -477,6 +510,102 @@ impl Editor {
         }
     }
 
+    fn toggle_git_sidebar(&mut self) {
+        self.git = scan_git(&self.tree.root);
+        if self.show_tree && self.sidebar_tab == SidebarTab::Git && self.focus == Focus::Tree {
+            self.sidebar_tab = SidebarTab::Explorer;
+        } else {
+            self.show_tree = true;
+            self.sidebar_tab = SidebarTab::Git;
+            self.focus = Focus::Tree;
+            self.clamp_git_selection();
+        }
+    }
+
+    fn git_rows(&self) -> Vec<GitRow> {
+        let mut rows = Vec::new();
+        let staged = self.git.staged_entries();
+        let unstaged = self.git.unstaged_entries();
+        if !staged.is_empty() {
+            rows.push(GitRow::Header(
+                format!("STAGED ({})", staged.len()),
+                "\x1b[1;38;2;166;227;161m",
+            ));
+            for e in staged {
+                if let Some(st) = e.staged {
+                    rows.push(GitRow::Item {
+                        path: e.path.clone(),
+                        rel: e.rel.clone(),
+                        status: st,
+                        staged: true,
+                    });
+                }
+            }
+        }
+        if !unstaged.is_empty() {
+            rows.push(GitRow::Header(
+                format!("CHANGES ({})", unstaged.len()),
+                "\x1b[1;38;2;249;226;175m",
+            ));
+            for e in unstaged {
+                if let Some(st) = e.unstaged {
+                    rows.push(GitRow::Item {
+                        path: e.path.clone(),
+                        rel: e.rel.clone(),
+                        status: st,
+                        staged: false,
+                    });
+                }
+            }
+        }
+        rows
+    }
+
+    fn clamp_git_selection(&mut self) {
+        let rows = self.git_rows();
+        if rows.is_empty() {
+            self.git_selected = 0;
+            return;
+        }
+        if self.git_selected >= rows.len() {
+            self.git_selected = rows.len() - 1;
+        }
+        if matches!(rows.get(self.git_selected), Some(GitRow::Header(..))) {
+            if let Some(idx) = rows
+                .iter()
+                .enumerate()
+                .skip(self.git_selected)
+                .find(|(_, r)| matches!(r, GitRow::Item { .. }))
+                .or_else(|| {
+                    rows.iter()
+                        .enumerate()
+                        .find(|(_, r)| matches!(r, GitRow::Item { .. }))
+                })
+                .map(|(i, _)| i)
+            {
+                self.git_selected = idx;
+            }
+        }
+    }
+
+    fn show_diff_for(&mut self, path: &Path, staged: bool) {
+        let root = self.git.toplevel.as_deref().unwrap_or(&self.tree.root);
+        let lines = git_diff_lines(root, path, staged);
+        self.bottom_tab = BottomTab::Output;
+        let mut out = self.output.lock().unwrap();
+        out.clear();
+        out.push(format!(
+            "▶ git diff{} {}",
+            if staged { " --cached" } else { "" },
+            path.strip_prefix(&self.tree.root).unwrap_or(path).display()
+        ));
+        for l in lines {
+            out.push(l);
+        }
+        drop(out);
+        self.show_output = true;
+    }
+
     fn open_fuzzy(&mut self) {
         let files = self.tree.all_files();
         self.fuzzy = Some(FuzzyFinder::open(&self.tree.root, files));
@@ -488,6 +617,7 @@ impl Editor {
         self.problems = scan_problems(&self.tree.root, self.path.as_deref(), &active_text);
         self.routes = scan_routes(&self.tree.root);
         self.db_lines = scan_db_lines(&self.tree.root);
+        self.git = scan_git(&self.tree.root);
     }
 
     fn switch_bottom_tab(&mut self, tab: BottomTab) {
@@ -971,7 +1101,14 @@ impl Editor {
             l.char_indices().take_while(|(b, _)| *b < col).count()
         };
         let mut diags: Vec<Diag> = self.diags.iter().filter(|d| d.runtime).cloned().collect();
-        if rebecca_core::chill::is_chill(&text) {
+        let mut purple_tokens = Vec::new();
+        let is_rebecca = self
+            .path
+            .as_ref()
+            .is_none_or(|p| p.extension().and_then(|e| e.to_str()) == Some("rebecca"));
+        if !is_rebecca {
+            // Non-.rebecca files (e.g. .rs, .md, .toml) shouldn't get Rebecca parser errors
+        } else if rebecca_core::chill::is_chill(&text) {
             for e in rebecca_core::chill::parser::parse(&text).errors {
                 let col = byte_to_char(e.span.line as usize, e.span.col as usize, &self.lines);
                 diags.push(Diag {
@@ -984,13 +1121,28 @@ impl Editor {
                 });
             }
         } else if !text.trim().is_empty() {
-            for e in rebecca_core::parse(&text).errors {
-                let col = byte_to_char(e.span.line as usize, e.span.col as usize, &self.lines);
-                diags.push(Diag { line: e.span.line as usize, col, len: e.span.len as usize, message: e.message, hint: Some("This is an enterprise file. Add `#define CHILL` as the first line to make life easy.".into()), runtime: false });
+            // Hostile enterprise mode: valid syntax bleeds red squiggles; broken syntax glows in 7 shades of purple!
+            let analysis = rebecca_core::analyze_for_editor(&text);
+            for d in analysis.red_squiggles {
+                let col = byte_to_char(d.span.line as usize, d.span.col as usize, &self.lines);
+                diags.push(Diag {
+                    line: d.span.line as usize,
+                    col,
+                    len: d.span.len as usize,
+                    message: d.message,
+                    hint: None,
+                    runtime: false,
+                });
+            }
+            for mut p in analysis.purple_errors {
+                p.span.col =
+                    byte_to_char(p.span.line as usize, p.span.col as usize, &self.lines) as u32;
+                purple_tokens.push(p);
             }
         }
         diags.sort_by_key(|d| (d.line, d.col));
         self.diags = diags;
+        self.purple_tokens = purple_tokens;
         self.diags_stale = false;
     }
 
@@ -1414,7 +1566,10 @@ impl Editor {
         }
         match name {
             "w" | "write" => {
-                self.save((!arg.is_empty()).then(|| PathBuf::from(arg)));
+                if self.save((!arg.is_empty()).then(|| PathBuf::from(arg))) {
+                    self.tree.refresh();
+                    self.git = scan_git(&self.tree.root);
+                }
             }
             "wq" | "x" => {
                 if self.save((!arg.is_empty()).then(|| PathBuf::from(arg))) {
@@ -1479,6 +1634,7 @@ impl Editor {
                     );
                 } else {
                     self.tree.refresh();
+                    self.git = scan_git(&self.tree.root);
                     self.open_file(target);
                 }
             }
@@ -1506,6 +1662,7 @@ impl Editor {
                             self.path = Some(dest.clone());
                         }
                         self.tree.refresh();
+                        self.git = scan_git(&self.tree.root);
                         self.say(format!("Renamed to {arg}"), Tone::Good);
                     }
                 }
@@ -1522,6 +1679,76 @@ impl Editor {
             "problems" | "diag" | "diags" => self.switch_bottom_tab(BottomTab::Problems),
             "routes" => self.switch_bottom_tab(BottomTab::Routes),
             "db" => self.switch_bottom_tab(BottomTab::Db),
+            "commit" => {
+                if arg.is_empty() {
+                    self.say("Usage: :commit <message>", Tone::Bad);
+                    return;
+                }
+                let root = self.git.toplevel.as_deref().unwrap_or(&self.tree.root);
+                match git_commit(root, arg) {
+                    Ok(summary) => {
+                        self.git = scan_git(&self.tree.root);
+                        self.clamp_git_selection();
+                        self.say(format!("✔ {summary}"), Tone::Good);
+                    }
+                    Err(e) => self.say(e, Tone::Bad),
+                }
+            }
+            "diff" => {
+                if let Some(p) = self.path.clone() {
+                    self.show_diff_for(&p, false);
+                }
+            }
+            "stage" => {
+                if let Some(p) = self.path.clone() {
+                    let root = self.git.toplevel.as_deref().unwrap_or(&self.tree.root);
+                    match git_stage(root, &p) {
+                        Ok(()) => {
+                            self.git = scan_git(&self.tree.root);
+                            self.say("Staged current file.", Tone::Good);
+                        }
+                        Err(e) => self.say(e, Tone::Bad),
+                    }
+                }
+            }
+            "git" => {
+                if arg == "init" {
+                    let res = Command::new("git")
+                        .arg("-C")
+                        .arg(&self.tree.root)
+                        .args(["init", "-q"])
+                        .status();
+                    match res {
+                        Ok(s) if s.success() => {
+                            self.git = scan_git(&self.tree.root);
+                            self.say("Initialized git repository.", Tone::Good);
+                        }
+                        _ => self.say("git init failed.", Tone::Bad),
+                    }
+                    return;
+                }
+                self.git = scan_git(&self.tree.root);
+                self.bottom_tab = BottomTab::Output;
+                self.output.lock().unwrap().clear();
+                self.out("▶ git status -sb");
+                if let Ok(out) = Command::new("git")
+                    .arg("-C")
+                    .arg(&self.tree.root)
+                    .args(["status", "-sb"])
+                    .output()
+                {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    for l in text.lines() {
+                        self.out(l);
+                    }
+                    if !out.status.success() {
+                        self.out(String::from_utf8_lossy(&out.stderr).trim());
+                    }
+                } else {
+                    self.out("git not found");
+                }
+                self.show_output = true;
+            }
             "clear" => self.output.lock().unwrap().clear(),
             "check" => {
                 self.refresh_diags();
@@ -1586,6 +1813,10 @@ impl Editor {
                     self.toggle_tree();
                     return;
                 }
+                Key::Ctrl('g') if self.mode != Mode::Insert => {
+                    self.toggle_git_sidebar();
+                    return;
+                }
                 Key::Ctrl('p') if self.mode != Mode::Insert => {
                     self.open_fuzzy();
                     return;
@@ -1627,6 +1858,7 @@ impl Editor {
             Mode::Command | Mode::Search => self.line_input_key(key),
             Mode::Visual | Mode::VisualLine => self.visual_key(key),
             Mode::Normal => match self.focus {
+                Focus::Tree if self.sidebar_tab == SidebarTab::Git => self.git_sidebar_key(key),
                 Focus::Tree => self.tree_key(key),
                 Focus::Panel => self.panel_key(key),
                 Focus::Editor => self.normal_key(key),
@@ -1676,6 +1908,107 @@ impl Editor {
         self.fuzzy = Some(fuzzy);
     }
 
+    fn git_sidebar_key(&mut self, key: Key) {
+        let rows = self.git_rows();
+        match key {
+            Key::Esc | Key::Ctrl('l') | Key::Ctrl('w') | Key::Tab => {
+                self.focus = Focus::Editor;
+            }
+            Key::Char('j') | Key::Down => {
+                for (i, r) in rows.iter().enumerate().skip(self.git_selected + 1) {
+                    if matches!(r, GitRow::Item { .. }) {
+                        self.git_selected = i;
+                        break;
+                    }
+                }
+            }
+            Key::Char('k') | Key::Up => {
+                for (i, r) in rows.iter().enumerate().take(self.git_selected).rev() {
+                    if matches!(r, GitRow::Item { .. }) {
+                        self.git_selected = i;
+                        break;
+                    }
+                }
+            }
+            Key::Enter | Key::Char('o') => {
+                if let Some(GitRow::Item { path, .. }) = rows.get(self.git_selected) {
+                    self.open_file(path.clone());
+                }
+            }
+            Key::Char('s') | Key::Char(' ') => {
+                if let Some(GitRow::Item { path, staged, .. }) = rows.get(self.git_selected) {
+                    let root = self
+                        .git
+                        .toplevel
+                        .clone()
+                        .unwrap_or_else(|| self.tree.root.clone());
+                    let res = if *staged {
+                        git_unstage(&root, path)
+                    } else {
+                        git_stage(&root, path)
+                    };
+                    match res {
+                        Ok(()) => {
+                            self.git = scan_git(&self.tree.root);
+                            self.clamp_git_selection();
+                        }
+                        Err(e) => self.say(e, Tone::Bad),
+                    }
+                }
+            }
+            Key::Char('u') => {
+                if let Some(GitRow::Item { path, .. }) = rows.get(self.git_selected) {
+                    let root = self
+                        .git
+                        .toplevel
+                        .clone()
+                        .unwrap_or_else(|| self.tree.root.clone());
+                    match git_unstage(&root, path) {
+                        Ok(()) => {
+                            self.git = scan_git(&self.tree.root);
+                            self.clamp_git_selection();
+                        }
+                        Err(e) => self.say(e, Tone::Bad),
+                    }
+                }
+            }
+            Key::Char('a') => {
+                let root = self
+                    .git
+                    .toplevel
+                    .clone()
+                    .unwrap_or_else(|| self.tree.root.clone());
+                match git_stage_all(&root) {
+                    Ok(()) => {
+                        self.git = scan_git(&self.tree.root);
+                        self.clamp_git_selection();
+                        self.say("Staged all changes.", Tone::Good);
+                    }
+                    Err(e) => self.say(e, Tone::Bad),
+                }
+            }
+            Key::Char('d') => {
+                if let Some(GitRow::Item { path, staged, .. }) = rows.get(self.git_selected) {
+                    self.show_diff_for(path, *staged);
+                }
+            }
+            Key::Char('c') => {
+                self.mode = Mode::Command;
+                self.input = "commit ".into();
+            }
+            Key::Char('R') => {
+                self.git = scan_git(&self.tree.root);
+                self.clamp_git_selection();
+                self.say("Refreshed git status.", Tone::Info);
+            }
+            Key::Char(':') => {
+                self.mode = Mode::Command;
+                self.input.clear();
+            }
+            _ => {}
+        }
+    }
+
     fn tree_key(&mut self, key: Key) {
         match key {
             Key::Esc | Key::Ctrl('l') | Key::Ctrl('w') | Key::Tab => {
@@ -1717,6 +2050,7 @@ impl Editor {
                     match res {
                         Ok(()) => {
                             self.tree.refresh();
+                            self.git = scan_git(&self.tree.root);
                             self.say(format!("Deleted {}", entry.name), Tone::Info);
                         }
                         Err(e) => self.say(format!("Delete failed: {e}"), Tone::Bad),
@@ -1725,7 +2059,8 @@ impl Editor {
             }
             Key::Char('R') => {
                 self.tree.refresh();
-                self.say("Refreshed file tree.", Tone::Info);
+                self.git = scan_git(&self.tree.root);
+                self.say("Refreshed file tree & git status.", Tone::Info);
             }
             Key::Char(':') => {
                 self.mode = Mode::Command;
@@ -1891,18 +2226,38 @@ impl Editor {
             return;
         }
 
-        // File tree sidebar click
+        // File tree / Git sidebar click
         if tw > 0 && ev.col <= tw && ev.row >= 2 && ev.row < panel_top {
             self.focus = Focus::Tree;
-            // Row 2 is the sidebar header ("EXPLORER")
-            if ev.row >= 3 {
-                let idx = self.tree.scroll + (ev.row - 3);
-                if let Some(entry) = self.tree.entries.get(idx).cloned() {
-                    self.tree.selected = idx;
-                    if entry.is_dir {
-                        self.tree.toggle_dir(&entry.path);
-                    } else {
-                        self.open_file(entry.path);
+            // Row 2 is sidebar tab bar: [Files] [Git]
+            if ev.row == 2 {
+                if ev.col <= 10 {
+                    self.sidebar_tab = SidebarTab::Explorer;
+                } else {
+                    self.sidebar_tab = SidebarTab::Git;
+                    self.git = scan_git(&self.tree.root);
+                    self.clamp_git_selection();
+                }
+                return;
+            }
+            // Row 3 is live git branch + status bar
+            if ev.row >= 4 {
+                if self.sidebar_tab == SidebarTab::Git {
+                    let idx = self.git_scroll + (ev.row - 4);
+                    let rows = self.git_rows();
+                    if let Some(GitRow::Item { path, .. }) = rows.get(idx) {
+                        self.git_selected = idx;
+                        self.open_file(path.clone());
+                    }
+                } else {
+                    let idx = self.tree.scroll + (ev.row - 4);
+                    if let Some(entry) = self.tree.entries.get(idx).cloned() {
+                        self.tree.selected = idx;
+                        if entry.is_dir {
+                            self.tree.toggle_dir(&entry.path);
+                        } else {
+                            self.open_file(entry.path);
+                        }
                     }
                 }
             }
@@ -2668,10 +3023,14 @@ impl Editor {
     // ----- drawing -----
 
     fn tree_width(&self) -> usize {
-        if self.show_tree && self.cols >= 64 {
-            26
-        } else {
+        if !self.show_tree || self.cols < 64 {
             0
+        } else if self.cols >= 120 {
+            32
+        } else if self.cols >= 90 {
+            28
+        } else {
+            24
         }
     }
 
@@ -2737,7 +3096,7 @@ impl Editor {
             out.push_str("\x1b[38;2;69;71;90m│");
             col += width + 1;
         }
-        let hint = " Ctrl-B tree · Ctrl-P files · Ctrl-J panel ";
+        let hint = " Ctrl-B files · Ctrl-G git · Ctrl-P find ";
         let hint_len = hint.chars().count();
         if col + hint_len < self.cols {
             let pad = self.cols - col - hint_len;
@@ -2754,32 +3113,150 @@ impl Editor {
         out.push_str("\x1b[0m");
         out.push_str(tree_bg);
         if row == 0 {
-            let root_name = self
-                .tree
-                .root
-                .file_name()
-                .map(|n| n.to_string_lossy().to_uppercase())
-                .unwrap_or_else(|| "WORKSPACE".into());
-            let title: String = format!(" ✦ {root_name}").chars().take(inner_w).collect();
-            let pad = inner_w.saturating_sub(title.chars().count());
-            let header_fg = if self.focus == Focus::Tree {
-                "\x1b[1;38;2;203;166;247m"
+            let n_chg = self.git.files.len();
+            let files_lbl = " Files ";
+            let git_lbl = if n_chg > 0 {
+                format!(" Git ({n_chg}) ")
             } else {
-                "\x1b[1;38;2;137;180;250m"
+                " Git ".to_string()
             };
+            let active_style = if self.focus == Focus::Tree {
+                "\x1b[1;38;2;17;17;27;48;2;203;166;247m"
+            } else {
+                "\x1b[1;38;2;17;17;27;48;2;137;180;250m"
+            };
+            let inactive_style = "\x1b[0m\x1b[48;2;24;24;37m\x1b[38;2;147;153;178m";
+            let (fs, gs) = match self.sidebar_tab {
+                SidebarTab::Explorer => (active_style, inactive_style),
+                SidebarTab::Git => (inactive_style, active_style),
+            };
+            let used = 1 + files_lbl.chars().count() + 1 + git_lbl.chars().count();
+            let pad = inner_w.saturating_sub(used);
             out.push_str(&format!(
-                "{header_fg}{title}{}\x1b[0m{tree_bg}\x1b[38;2;69;71;90m│",
+                " {fs}{files_lbl}\x1b[0m{tree_bg} {gs}{git_lbl}\x1b[0m{tree_bg}{}\x1b[38;2;69;71;90m│",
                 " ".repeat(pad)
             ));
             return;
         }
-        let idx = self.tree.scroll + (row - 1);
+        if row == 1 {
+            match &self.git.branch {
+                Some(b) => {
+                    let n = self.git.files.len();
+                    let (pill_fg, pill) = if n == 0 {
+                        ("\x1b[38;2;166;227;161m", "✓ clean".to_string())
+                    } else {
+                        ("\x1b[1;38;2;249;226;175m", format!("{n} chg"))
+                    };
+                    let pill_w = pill.chars().count() + 1;
+                    let max_branch = inner_w.saturating_sub(pill_w + 4);
+                    let branch_disp = if b.chars().count() > max_branch && max_branch > 1 {
+                        let cut: String = b.chars().take(max_branch - 1).collect();
+                        format!("{cut}…")
+                    } else {
+                        b.chars().take(max_branch).collect()
+                    };
+                    let left = format!(" ⎇ {branch_disp}");
+                    let pad = inner_w.saturating_sub(left.chars().count() + pill_w);
+                    out.push_str(&format!(
+                        "\x1b[38;2;203;166;247m{left}{}{pill_fg}{pill} \x1b[0m{tree_bg}\x1b[38;2;69;71;90m│",
+                        " ".repeat(pad)
+                    ));
+                }
+                None => {
+                    let text: String = " no git (:git init)".chars().take(inner_w).collect();
+                    let pad = inner_w.saturating_sub(text.chars().count());
+                    out.push_str(&format!(
+                        "\x1b[38;2;108;112;134m{text}{}\x1b[0m{tree_bg}\x1b[38;2;69;71;90m│",
+                        " ".repeat(pad)
+                    ));
+                }
+            }
+            return;
+        }
+        if self.sidebar_tab == SidebarTab::Git {
+            let rows = self.git_rows();
+            let idx = self.git_scroll + (row - 2);
+            if rows.is_empty() {
+                if row == 2 {
+                    let msg: String = " ✓ Working tree clean".chars().take(inner_w).collect();
+                    let pad = inner_w.saturating_sub(msg.chars().count());
+                    out.push_str(&format!(
+                        "\x1b[38;2;166;227;161m{msg}{}\x1b[0m{tree_bg}\x1b[38;2;69;71;90m│",
+                        " ".repeat(pad)
+                    ));
+                } else if row == 4 {
+                    let msg: String = " s stage · u unstage".chars().take(inner_w).collect();
+                    let pad = inner_w.saturating_sub(msg.chars().count());
+                    out.push_str(&format!(
+                        "\x1b[38;2;108;112;134m{msg}{}\x1b[0m{tree_bg}\x1b[38;2;69;71;90m│",
+                        " ".repeat(pad)
+                    ));
+                } else if row == 5 {
+                    let msg: String = " d diff · c commit".chars().take(inner_w).collect();
+                    let pad = inner_w.saturating_sub(msg.chars().count());
+                    out.push_str(&format!(
+                        "\x1b[38;2;108;112;134m{msg}{}\x1b[0m{tree_bg}\x1b[38;2;69;71;90m│",
+                        " ".repeat(pad)
+                    ));
+                } else {
+                    out.push_str(&format!("{}\x1b[38;2;69;71;90m│", " ".repeat(inner_w)));
+                }
+                return;
+            }
+            match rows.get(idx) {
+                Some(GitRow::Header(title, color)) => {
+                    let clipped: String = format!(" {title}").chars().take(inner_w).collect();
+                    let pad = inner_w.saturating_sub(clipped.chars().count());
+                    out.push_str(&format!(
+                        "{color}{clipped}{}\x1b[0m{tree_bg}\x1b[38;2;69;71;90m│",
+                        " ".repeat(pad)
+                    ));
+                }
+                Some(GitRow::Item { rel, status, .. }) => {
+                    let is_sel = idx == self.git_selected;
+                    let row_bg = if is_sel && self.focus == Focus::Tree {
+                        "\x1b[48;2;69;71;110m"
+                    } else if is_sel {
+                        "\x1b[48;2;49;50;68m"
+                    } else {
+                        tree_bg
+                    };
+                    let text_w = inner_w.saturating_sub(2);
+                    let raw = format!("  {rel}");
+                    let clipped: String = raw.chars().take(text_w).collect();
+                    let pad = text_w.saturating_sub(clipped.chars().count());
+                    out.push_str(&format!(
+                        "{row_bg}\x1b[38;2;205;214;244m{clipped}{}{}{} \x1b[0m{tree_bg}\x1b[38;2;69;71;90m│",
+                        " ".repeat(pad),
+                        status.ansi_fg(),
+                        status.badge()
+                    ));
+                }
+                None => {
+                    out.push_str(&format!("{}\x1b[38;2;69;71;90m│", " ".repeat(inner_w)));
+                }
+            }
+            return;
+        }
+        let idx = self.tree.scroll + (row - 2);
         if let Some(entry) = self.tree.entries.get(idx) {
             let is_sel = idx == self.tree.selected;
             let is_open = self
                 .path
                 .as_ref()
                 .is_some_and(|p| same_path(p, &entry.path));
+            let git_status = if entry.is_dir {
+                None
+            } else {
+                self.git.file_status(&entry.path)
+            };
+            let dir_dirty = entry.is_dir && self.git.dir_is_dirty(&entry.path);
+            let badge_w = if git_status.is_some() || dir_dirty {
+                2
+            } else {
+                0
+            };
+            let text_w = inner_w.saturating_sub(badge_w);
             let indent = "  ".repeat(entry.depth.min(5));
             let icon = if entry.is_dir {
                 if entry.expanded {
@@ -2793,8 +3270,8 @@ impl Editor {
                 "· "
             };
             let raw = format!(" {indent}{icon}{}", entry.name);
-            let clipped: String = raw.chars().take(inner_w).collect();
-            let pad = inner_w.saturating_sub(clipped.chars().count());
+            let clipped: String = raw.chars().take(text_w).collect();
+            let pad = text_w.saturating_sub(clipped.chars().count());
             let row_bg = if is_sel && self.focus == Focus::Tree {
                 "\x1b[48;2;69;71;110m"
             } else if is_sel {
@@ -2806,13 +3283,27 @@ impl Editor {
                 "\x1b[38;2;137;180;250m"
             } else if is_open {
                 "\x1b[1;38;2;166;227;161m"
+            } else if let Some(st) = git_status {
+                match st {
+                    GitStatus::Modified => "\x1b[38;2;249;226;175m",
+                    GitStatus::Added | GitStatus::Untracked => "\x1b[38;2;166;227;161m",
+                    GitStatus::Deleted | GitStatus::Conflict => "\x1b[38;2;243;139;168m",
+                    GitStatus::Renamed => "\x1b[38;2;137;220;235m",
+                }
             } else if entry.name.ends_with(".rebecca") {
                 "\x1b[38;2;245;194;231m"
             } else {
                 "\x1b[38;2;186;194;222m"
             };
+            let badge = if let Some(st) = git_status {
+                format!("{}{} ", st.ansi_fg(), st.badge())
+            } else if dir_dirty {
+                "\x1b[38;2;249;226;175m• ".to_string()
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "{row_bg}{fg}{clipped}{}\x1b[0m{tree_bg}\x1b[38;2;69;71;90m│",
+                "{row_bg}{fg}{clipped}{}{badge}\x1b[0m{tree_bg}\x1b[38;2;69;71;90m│",
                 " ".repeat(pad)
             ));
         } else {
@@ -2865,10 +3356,23 @@ impl Editor {
                 let start = lines.len().saturating_sub(body_rows);
                 for i in 0..body_rows {
                     let text = lines.get(start + i).map(String::as_str).unwrap_or("");
-                    let color = if text.starts_with("error") || text.contains("✖") {
+                    let color = if text.starts_with("error")
+                        || text.contains("✖")
+                        || (text.starts_with('-') && !text.starts_with("---"))
+                    {
                         "\x1b[38;2;243;139;168m"
-                    } else if text.starts_with('▶') || text.starts_with('✔') {
+                    } else if text.starts_with('▶')
+                        || text.starts_with('✔')
+                        || (text.starts_with('+') && !text.starts_with("+++"))
+                    {
                         "\x1b[38;2;166;227;161m"
+                    } else if text.starts_with("@@") {
+                        "\x1b[38;2;203;166;247m"
+                    } else if text.starts_with("diff ")
+                        || text.starts_with("+++")
+                        || text.starts_with("---")
+                    {
+                        "\x1b[1;38;2;137;180;250m"
                     } else if text.trim_start().starts_with("hint:") {
                         "\x1b[38;2;148;226;213m"
                     } else {
@@ -3042,8 +3546,8 @@ impl Editor {
         if self.cx >= self.left + width {
             self.left = self.cx + 1 - width;
         }
-        // Keep selected file tree entry scrolled into view
-        let tree_visible = rows.saturating_sub(1).max(1);
+        // Keep selected file tree entry scrolled into view (2 header rows: workspace + git)
+        let tree_visible = rows.saturating_sub(2).max(1);
         if self.tree.selected < self.tree.scroll {
             self.tree.scroll = self.tree.selected;
         }
@@ -3115,8 +3619,20 @@ impl Editor {
                         (y, x) >= a && (y, x) <= b
                     }
                 });
-                let under = diag.is_some_and(|d| x >= d.col && x < d.col + d.len.max(1));
-                let key = (styles[x], selected, under, search_hits[x]);
+                let under = self
+                    .diags
+                    .iter()
+                    .any(|d| d.line == y && x >= d.col && x < d.col + d.len.max(1));
+                let purple = self
+                    .purple_tokens
+                    .iter()
+                    .find(|p| {
+                        p.span.line as usize == y
+                            && x >= p.span.col as usize
+                            && x < p.span.col as usize + (p.span.len as usize).max(1)
+                    })
+                    .map(|p| p.shade_index);
+                let key = (styles[x], selected, under, search_hits[x], purple);
                 if last_style != Some(key) {
                     out.push_str("\x1b[0m");
                     out.push_str(if selected {
@@ -3126,7 +3642,11 @@ impl Editor {
                     } else {
                         bg
                     });
-                    out.push_str(styles[x].ansi());
+                    if let Some(shade) = purple {
+                        out.push_str(highlight::purple_error_ansi(shade));
+                    } else {
+                        out.push_str(styles[x].ansi());
+                    }
                     if under {
                         out.push_str("\x1b[4:3m\x1b[58;2;243;139;168m");
                     }
@@ -3152,6 +3672,9 @@ impl Editor {
             (Mode::VisualLine, _) => ("V-LINE", "203;166;247"),
             (Mode::Command, _) => ("COMMAND", "250;179;135"),
             (Mode::Search, _) => ("SEARCH", "249;226;175"),
+            (Mode::Normal, Focus::Tree) if self.sidebar_tab == SidebarTab::Git => {
+                ("GIT", "166;227;161")
+            }
             (Mode::Normal, Focus::Tree) => ("TREE", "203;166;247"),
             (Mode::Normal, Focus::Panel) => ("PANEL", "148;226;213"),
             (Mode::Normal, Focus::Editor) => ("NORMAL", "137;180;250"),
@@ -3173,8 +3696,14 @@ impl Editor {
             })
             .unwrap_or_else(|| "[untitled]".into());
         let errs = self.diags.len();
+        let branch_pill = self
+            .git
+            .branch
+            .as_ref()
+            .map(|b| format!("\x1b[48;2;69;71;90m\x1b[38;2;203;166;247m ⎇ {b} "))
+            .unwrap_or_default();
         let left = format!(
-            "\x1b[0m\x1b[1;38;2;17;17;27;48;2;{color}m {mode} \x1b[0m\x1b[48;2;49;50;68m\x1b[38;2;205;214;244m {name}{} \x1b[0m\x1b[48;2;49;50;68m{} ",
+            "\x1b[0m\x1b[1;38;2;17;17;27;48;2;{color}m {mode} \x1b[0m{branch_pill}\x1b[48;2;49;50;68m\x1b[38;2;205;214;244m {name}{} \x1b[0m\x1b[48;2;49;50;68m{} ",
             if self.dirty { " [+]" } else { "" },
             if chill { "\x1b[1;38;2;245;194;231m✦ chill" } else { "\x1b[38;2;180;190;254menterprise" }
         );
@@ -3206,6 +3735,11 @@ impl Editor {
         match self.mode {
             Mode::Command => out.push_str(&format!("\x1b[38;2;205;214;244m:{}", self.input)),
             Mode::Search => out.push_str(&format!("\x1b[38;2;205;214;244m/{}", self.input)),
+            _ if self.focus == Focus::Tree && self.sidebar_tab == SidebarTab::Git => {
+                out.push_str(
+                    "\x1b[38;2;186;194;222mGit: Enter open · s/Space stage/unstage · a stage all · d diff · c commit · R refresh · Esc editor",
+                );
+            }
             _ if self.focus == Focus::Tree => {
                 out.push_str(
                     "\x1b[38;2;186;194;222mTree: Enter/l open · h collapse · a new file · A new dir · r rename · d delete · Esc editor",
@@ -3311,7 +3845,8 @@ impl Editor {
 }
 
 const HELP: &str = "rebecca edit (TUI IDE)
-  IDE        Ctrl-B toggle file tree · Ctrl-P fuzzy file finder · Ctrl-J bottom panel
+  IDE        Ctrl-B file tree · Ctrl-G git source control · Ctrl-P fuzzy finder · Ctrl-J panel
+  Git        s/Space stage/unstage · a stage all · d colored diff · c commit · :commit <msg> · :diff
   Tabs       gt / gT next/prev tab · :bn :bp :bd close tab · click tabs or files with mouse
   Panels     F2 Problems · F3 Routes · F4 DB · F5 Run · :out :problems :routes :db
   Tree       j/k move · Enter/l open · h collapse · a new file · A dir · r rename · d delete
@@ -3321,7 +3856,7 @@ const HELP: &str = "rebecca edit (TUI IDE)
   Insert     Tab expands a snippet or accepts a completion · Ctrl-n Ctrl-p pick
   Problems   ]d [d next/previous problem · K shows help for the word
   Files      :w :q :wq :q! :e file · Ctrl-s saves
-  Rebecca    :gen resource Post title:text · :routes · :check · :snip";
+  Rebecca    :gen resource Post title:text · :routes · :check · :snip · :git";
 
 pub fn run(path: Option<PathBuf>) -> ExitCode {
     if !io::stdout().is_terminal() {
@@ -3451,8 +3986,29 @@ mod tests {
         e.refresh_diags();
         assert_eq!(e.diags.len(), 1);
         assert_eq!(e.diags[0].line, 1);
+        assert!(e.purple_tokens.is_empty());
         e.jump_diag(true);
         assert_eq!(e.cy, 1);
+    }
+
+    #[test]
+    fn enterprise_files_get_red_squiggles_on_valid_and_purple_on_invalid() {
+        let valid = "#ifndef A_H\n#define A_H\npackage com.a;\npublic static final class A extends AbstractSingletonBean {\npublic static void main() throws EverythingException {\n$x = 1;\n}\n}\n#endif";
+        let mut e = ed(valid);
+        e.refresh_diags();
+        assert!(
+            !e.diags.is_empty(),
+            "valid enterprise code should get red squiggles"
+        );
+        assert!(e.purple_tokens.is_empty());
+
+        let broken = "#pragma once\n@ % ? ~ ^ ` \\";
+        let mut b = ed(broken);
+        b.refresh_diags();
+        assert!(
+            b.purple_tokens.len() >= 7,
+            "broken enterprise code should glow in 7 shades of purple"
+        );
     }
 
     #[test]

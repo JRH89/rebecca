@@ -265,6 +265,11 @@ get "/about" {{
     write_new(&root.join(".gitignore"), "db/\n", &mut made)?;
     write_new(&root.join("public/.keep"), "", &mut made)?;
     fs::create_dir_all(root.join("app")).map_err(|e| e.to_string())?;
+    let _ = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["init", "-q"])
+        .status();
     Ok(made)
 }
 
@@ -616,6 +621,7 @@ mod tests {
         let dir = temp();
         let app_dir = dir.join("counterdemo");
         new_app(app_dir.to_str().unwrap()).unwrap();
+        assert!(app_dir.join(".git").exists(), "new_app should run git init");
 
         let app = App::open(&app_dir, true).expect("starter app opens cleanly");
         let get_home = |cookie: &Option<String>| {

@@ -63,6 +63,7 @@ pub enum Stmt {
     Theme(ThemeDef),
     Animation(AnimationDef),
     Test(TestDef),
+    Every(EveryDef),
     Expect(Expr, Span),
 }
 
@@ -95,6 +96,27 @@ pub struct TestDef {
     pub name: String,
     pub body: Arc<Block>,
     pub span: Span,
+}
+
+/// `every 10 minutes { ... }`: work that an app does by itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EveryDef {
+    /// `10 minutes`, as it was written.
+    pub words: String,
+    /// Seconds between runs.
+    pub seconds: f64,
+    /// Seconds after midnight, or after Monday began, for `every day at "9:00"`.
+    pub offset: f64,
+    pub body: Arc<Block>,
+    pub span: Span,
+}
+
+impl EveryDef {
+    /// The first time after `now` that this runs. It follows the clock, so `every hour` is on the
+    /// hour and restarting the app doesn't move it.
+    pub fn next(&self, now: f64) -> f64 {
+        ((now - self.offset) / self.seconds).floor() * self.seconds + self.seconds + self.offset
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -289,6 +311,7 @@ impl Stmt {
             Stmt::Theme(t) => t.span,
             Stmt::Animation(a) => a.span,
             Stmt::Test(t) => t.span,
+            Stmt::Every(e) => e.span,
         }
     }
 
@@ -303,6 +326,7 @@ impl Stmt {
             | Stmt::Theme(_)
             | Stmt::Animation(_)
             | Stmt::Test(_)
+            | Stmt::Every(_)
             | Stmt::Import(..)
             | Stmt::Assign { .. } => true,
             Stmt::Expr(Expr::Call { callee, .. }) => {

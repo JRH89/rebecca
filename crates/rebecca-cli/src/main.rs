@@ -8,6 +8,7 @@ use std::time::Duration;
 
 mod chill_cmd;
 mod editor;
+mod learn;
 mod repl;
 mod scaffold;
 mod styles;

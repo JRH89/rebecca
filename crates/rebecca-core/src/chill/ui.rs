@@ -1,6 +1,9 @@
 //! Page elements built by Rebecca code, rendered to HTML.
 //! Apps never write HTML or JavaScript: everything here is escaped, and styled by `style`.
 
+use super::chart::Chart;
+use super::markdown;
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Node {
     pub kind: &'static str,
@@ -11,6 +14,7 @@ pub struct Node {
     pub class: String,
     /// CSS for this one element, from `card(padding: 20)`. Already checked by the style compiler.
     pub style: String,
+    pub chart: Option<Box<Chart>>,
 }
 
 impl Node {
@@ -266,6 +270,16 @@ fn render_node(n: &Node, out: &mut String) {
             render(&n.children, out);
             out.push_str("</table></div>");
         }
+        "chart" => {
+            if let Some(chart) = &n.chart {
+                out.push_str(&chart.html(&look("chart", n)));
+            }
+        }
+        "markdown" => {
+            out.push_str(&format!("<div{}>", look("markdown", n)));
+            out.push_str(&markdown::html(&n.text));
+            out.push_str("</div>");
+        }
         "tr" => wrap("tr", "", n, out),
         "th" => wrap("th", "", n, out),
         "td" => wrap("td", "", n, out),
@@ -396,6 +410,11 @@ pub struct Shell<'a> {
     pub auth: bool,
     pub csrf: &'a str,
     pub flash: Option<&'a str>,
+    pub language: &'a str,
+    /// For search results and links that people share. Empty for none.
+    pub description: &'a str,
+    /// The whole address of a picture for shared links. Empty for none.
+    pub image: &'a str,
     /// The page's whole stylesheet.
     pub css: &'a str,
     /// Classes and styles for this page, from `page.landing "Hi" { ... }`.
@@ -441,7 +460,24 @@ pub fn document(s: &Shell) -> String {
     };
     let icon = favicon_data_uri(s.accent);
     let theme = escape(s.accent);
-    out.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
+    out.push_str(&format!("<!doctype html><html lang=\"{}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">", if s.language.is_empty() { "en".into() } else { escape(s.language) }));
+    let page = if s.title.is_empty() {
+        s.app_name
+    } else {
+        s.title
+    };
+    for (kind, name, content) in [
+        ("name", "description", s.description),
+        ("property", "og:title", page),
+        ("property", "og:site_name", s.app_name),
+        ("property", "og:description", s.description),
+        ("property", "og:image", s.image),
+    ] {
+        if !content.is_empty() {
+            let content = escape(content);
+            out.push_str(&format!("<meta {kind}=\"{name}\" content=\"{content}\">"));
+        }
+    }
     out.push_str(&format!(
         "<meta name=\"theme-color\" content=\"{theme}\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,{icon}\"><title>{title}</title><style>{}</style></head><body{}>",
         s.css,

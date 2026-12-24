@@ -30,6 +30,8 @@
 
   START
 
+      rebecca learn                  new here? short lessons, right in the terminal
+
       rebecca new blog               a new app in ./blog
       cd blog
       rebecca serve                  http://127.0.0.1:3000
@@ -177,8 +179,33 @@
     Layout   page section hero card box row columns grid stack center narrow
              spacer divider details popup
     Things   link button image table list item stat avatar progress
-             pagination
+             chart markdown pagination
     Forms    form field textarea checkbox select submit
+
+  Charts draw themselves from whatever you have:
+
+      page "Numbers" {
+        chart { Mon: 3, Tue: 5, Wed: 2 }, title: "Cakes sold"
+        chart Post, count: .mood                         # how many of each
+        chart Post, count: .created_at, type: "line"     # how many each day
+        chart Bake, x: .name, y: .price, unit: "$"
+        chart $sales, x: "month", y: ["cakes", "bread"]  # two lines or bars
+      }
+
+  They're columns, bars, a line or an area, whichever fits, unless you say so
+  with `type:`. Point at one to see its numbers.
+
+  `markdown $post.body` shows text with **bold**, # titles, - lists, tables
+  and [links](/). It's safe for text that strangers wrote.
+
+  Tell search engines and shared links what a page is about:
+
+      page "Lemon cake", description: "Ready in 40 minutes.", image: "/public/cake.jpg" {
+        "..."
+      }
+
+  `app { description: "..." }` is for every page that doesn't say, and
+  `app { language: "es" }` says what language your site is in.
 
   Make your own out of them. `children` is whatever goes in the block:
 
@@ -340,6 +367,16 @@
 
   Or let `resource Post` write all of that. Your own routes win over the ones
   it makes, so you can replace them one at a time.
+
+
+  AGAIN AND AGAIN
+
+      every 10 minutes { print "Still here" }
+      every day at "9:00" { Post.where({ mood: "grumpy" }).each(.delete) }
+
+  This runs by itself while the app does. It goes by the clock, so `every hour`
+  is on the hour, days start at midnight and weeks on Monday, all in UTC. If
+  one goes wrong you see why in the terminal, and the app carries on.
 
 
   LOGIN

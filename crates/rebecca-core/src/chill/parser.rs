@@ -646,6 +646,7 @@ impl Parser {
             "animation" => matches!(next, Tok::Ident(_)),
             "theme" => matches!(next, Tok::LBrace | Tok::Str(_) | Tok::Ident(_)),
             "test" => matches!(next, Tok::Str(_)) && matches!(self.peek_at(2), Tok::LBrace),
+            "every" => matches!(next, Tok::Num(_) | Tok::Ident(_)),
             "resource" => {
                 matches!(next, Tok::Ident(n) if n.starts_with(|c: char| c.is_ascii_uppercase()))
             }
@@ -743,6 +744,7 @@ impl Parser {
                 let body = Arc::new(self.block()?);
                 Ok(Stmt::Test(TestDef { name, body, span }))
             }
+            "every" => self.every(span),
             _ => {
                 let Tok::Ident(name) = self.advance().tok else {
                     unreachable!()
@@ -751,6 +753,102 @@ impl Parser {
                 Ok(Stmt::Resource(name, span))
             }
         }
+    }
+
+    /// The rest of `every 10 minutes { ... }` or `every day at "9:00" { ... }`.
+    fn every(&mut self, span: Span) -> PResult<Stmt> {
+        const DAY: f64 = 86_400.0;
+        let at = self.span();
+        let count = match *self.peek() {
+            Tok::Num(n) => {
+                self.advance();
+                Some(n)
+            }
+            _ => None,
+        };
+        let unit_at = self.span();
+        let unit = match self.peek().clone() {
+            Tok::Ident(unit) => {
+                self.advance();
+                unit
+            }
+            _ => String::new(),
+        };
+        let one = match unit.strip_suffix('s').unwrap_or(&unit) {
+            "second" => 1.0,
+            "minute" => 60.0,
+            "hour" => 3600.0,
+            "day" => DAY,
+            "week" => 7.0 * DAY,
+            _ => {
+                self.error(
+                    unit_at,
+                    match count {
+                        Some(n) if unit.is_empty() => format!("Every {n} what?"),
+                        _ => format!("I don't know how long a `{unit}` is."),
+                    },
+                    Some("Say seconds, minutes, hours, days or weeks, like `every 10 minutes { ... }`."),
+                );
+                return Err(());
+            }
+        };
+        let seconds = one * count.unwrap_or(1.0);
+        if seconds < 1.0 {
+            self.error(at, "This can't run more than once a second.", None);
+            return Err(());
+        }
+        let mut words = count.map_or(unit.clone(), |n| format!("{n} {unit}"));
+        // Weeks start on Monday, and 1970 started on a Thursday.
+        let mut offset = if seconds % (7.0 * DAY) == 0.0 {
+            4.0 * DAY
+        } else {
+            0.0
+        };
+        if matches!(self.peek(), Tok::Ident(w) if w == "at") {
+            self.advance();
+            let time_at = self.span();
+            let text = match self.advance().tok {
+                Tok::Str(parts) => match parts.as_slice() {
+                    [StrPart::Lit(t)] => t.clone(),
+                    _ => String::new(),
+                },
+                _ => String::new(),
+            };
+            let clock = text.split_once(':').and_then(|(h, m)| {
+                let (h, m): (u32, u32) = (h.trim().parse().ok()?, m.trim().parse().ok()?);
+                (h < 24 && m < 60).then_some(f64::from(h * 3600 + m * 60))
+            });
+            match clock {
+                _ if one < DAY => {
+                    self.error(
+                        time_at,
+                        "`at` goes with days and weeks.",
+                        Some("Like `every day at \"9:00\" { ... }`."),
+                    );
+                    return Err(());
+                }
+                None => {
+                    self.error(
+                        time_at,
+                        "`at` needs a time from \"0:00\" to \"23:59\".",
+                        Some("Like `every day at \"9:00\" { ... }`."),
+                    );
+                    return Err(());
+                }
+                Some(clock) => {
+                    offset += clock;
+                    words = format!("{words} at {text}");
+                }
+            }
+        }
+        let body = Arc::new(self.block()?);
+        Ok(Stmt::Every(EveryDef {
+            words,
+            seconds,
+            offset,
+            body,
+            span,
+        }))
     }
 
     fn check_style(&mut self, body: &StyleBody) {
@@ -1248,8 +1346,16 @@ impl Parser {
             Tok::Not => !matches!(self.peek_at(n + 1), Tok::In),
             Tok::LBracket => gap && !on_var,
             // `app { name: "Blog" }` and `Post.create { ... }` take a record, not a block.
+            // Neither does anything whose `{` is followed by `name:`, as in `chart { Mon: 3 }`.
             Tok::LBrace => {
-                matches!(root.as_str(), "app" | "nav")
+                let mut inside = n + 1;
+                while matches!(self.peek_at(inside), Tok::Newline) {
+                    inside += 1;
+                }
+                let named = matches!(self.peek_at(inside), Tok::Ident(_) | Tok::Str(_))
+                    && matches!(self.peek_at(inside + 1), Tok::Colon);
+                named
+                    || matches!(root.as_str(), "app" | "nav")
                     || n > 1 && (on_var || root.starts_with(|c: char| c.is_ascii_uppercase()))
             }
             _ => false,
@@ -1314,7 +1420,13 @@ impl Parser {
             self.advance();
             self.advance();
             self.skip_newlines();
-            let value = self.expr()?;
+            // `chart Pet, count: .kind`
+            let short = callee == "chart" && matches!(name.as_str(), "x" | "y" | "count");
+            let value = if short {
+                self.expr_about_it()?
+            } else {
+                self.expr()?
+            };
             named.push(NamedArg { name, value, span });
             return Ok(());
         }
@@ -1325,23 +1437,31 @@ impl Parser {
                 Some("Move this before the `name: value` ones."),
             );
         }
-        let outer = self.implicit_it.take();
-        let mut value = self.expr()?;
-        if TAKES_FN.contains(&callee) {
-            if let Some(span) = self.implicit_it.take() {
-                value = Expr::Lambda {
-                    params: Arc::new(vec![Param {
-                        name: "it".into(),
-                        default: None,
-                    }]),
-                    body: Arc::new(vec![Stmt::Expr(value)]),
-                    span,
-                };
-            }
-        }
-        self.implicit_it = self.implicit_it.or(outer);
+        let value = if TAKES_FN.contains(&callee) {
+            self.expr_about_it()?
+        } else {
+            self.expr()?
+        };
         args.push(value);
         Ok(())
+    }
+
+    /// A value where `.age > 3` is short for `$it => $it.age > 3`.
+    fn expr_about_it(&mut self) -> PResult<Expr> {
+        let outer = self.implicit_it.take();
+        let mut value = self.expr()?;
+        if let Some(span) = self.implicit_it.take() {
+            value = Expr::Lambda {
+                params: Arc::new(vec![Param {
+                    name: "it".into(),
+                    default: None,
+                }]),
+                body: Arc::new(vec![Stmt::Expr(value)]),
+                span,
+            };
+        }
+        self.implicit_it = outer;
+        Ok(value)
     }
 
     fn assign_op(&self) -> Option<AssignOp> {

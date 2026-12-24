@@ -58,6 +58,8 @@ const CHILL_HELP: &str = "\
   help card   what a word does and how to write it
   .clear      forget everything
   .exit       leave (so does Ctrl-D)
+
+  New to this? `rebecca learn` has short lessons.
 ";
 
 fn run_chill_repl() -> ExitCode {
@@ -150,7 +152,7 @@ fn chill_session() -> ExitCode {
 }
 
 /// A value the way you'd write it, so `"5"` and `5` look different.
-fn shown(value: &Value) -> String {
+pub fn shown(value: &Value) -> String {
     match value {
         Value::Str(s) => {
             let mut out = String::new();

@@ -10,7 +10,7 @@ pub const ELEMENT_DOCS: &[Doc] = &[
     (
         "page",
         "page \"Title\" { ... }",
-        "A page. The title goes in the browser's tab.",
+        "A page. The title goes in the browser's tab. `description:` is for search results, and `image:` for links that people share.",
     ),
     ("heading", "heading \"Text\"", "A big title."),
     ("subheading", "subheading \"Text\"", "A smaller title."),
@@ -162,10 +162,47 @@ pub const ELEMENT_DOCS: &[Doc] = &[
         "A bar that fills up.",
     ),
     (
+        "chart",
+        "chart { Mon: 3, Tue: 5 }, title: \"Cakes\"",
+        "Numbers as bars or a line. For records, `x: .name` names them and `y: .price` is the number, or `count: .kind` counts them. Also `type:` (columns, bars, line, area) and `unit:`.",
+    ),
+    (
+        "markdown",
+        "markdown $post.body",
+        "Text with **bold**, # titles, - lists and [links](/), safe for what visitors write.",
+    ),
+    (
         "children",
         "children",
         "Inside your own function: whatever was put in its `{ ... }`.",
     ),
+];
+
+/// What the named settings of elements are for, as in `link "Home", to: "/"`.
+pub const OPTION_DOCS: &[(&str, &str)] = &[
+    ("to", "the address it goes to"),
+    ("tone", "success, danger, warning or ghost"),
+    ("alt", "what the picture shows"),
+    ("id", "a name, for links like \"#menu\""),
+    ("subtitle", "smaller words below"),
+    ("value", "what it starts with"),
+    ("open", "true to start open"),
+    ("max", "how much a full bar is"),
+    ("label", "the words next to it"),
+    ("type", "what kind"),
+    ("placeholder", "a hint inside the empty box"),
+    ("required", "true if it can't be empty"),
+    ("options", "what there is to pick from"),
+    ("show", "which columns"),
+    ("record", "what to edit"),
+    ("method", "\"get\" for a search"),
+    ("title", "the words above it"),
+    ("x", "what names each one"),
+    ("y", "the number, or a list of them"),
+    ("count", "count how many there are of each"),
+    ("unit", "\"$\", \"%\" or a word after the number"),
+    ("description", "a sentence for search results"),
+    ("image", "a picture for shared links"),
 ];
 
 pub const BUILTIN_DOCS: &[Doc] = &[
@@ -318,7 +355,11 @@ pub const BUILTIN_DOCS: &[Doc] = &[
         "Without nulls and empty text.",
     ),
     ("unique", "$list.unique()", "Without repeats."),
-    ("reverse", "$list.reverse()", "Back to front."),
+    (
+        "reverse",
+        "$list.reverse()",
+        "Back to front. Text can do it too.",
+    ),
     ("shuffle", "$list.shuffle()", "In a random order."),
     (
         "sort",
@@ -589,6 +630,11 @@ pub const WORD_DOCS: &[Doc] = &[
         "In a test: this has to be true.",
     ),
     (
+        "every",
+        "every 10 minutes { ... }",
+        "Do this again and again while the app runs. Also `every day at \"9:00\"`, in UTC.",
+    ),
+    (
         "import",
         "import \"helpers.rebecca\"",
         "Use another file. Files next to app.rebecca are included already.",
@@ -857,6 +903,16 @@ mod tests {
         for code in &examples {
             let parsed = parse(code);
             assert!(parsed.errors.is_empty(), "{:?}\n{code}", parsed.errors);
+        }
+    }
+
+    #[test]
+    fn settings_are_documented() {
+        for (element, options) in crate::chill::interp::OPTIONS {
+            for (name, _) in *options {
+                let known = OPTION_DOCS.iter().any(|(n, _)| n == name);
+                assert!(known || matches!(*name, "href" | "src"), "{element} {name}");
+            }
         }
     }
 

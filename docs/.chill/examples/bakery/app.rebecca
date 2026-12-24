@@ -48,7 +48,7 @@ fn bake_card($bake) {
 get "/" {
   $kind = $query.kind
   $bakes = Bake.all().filter(not $kind or .kind == $kind)
-  page "Fresh this morning" {
+  page "Fresh this morning", description: "Bread, buns and cakes, baked before sunrise and gone by noon." {
     hero.big.sunrise "Bread worth waking up for.", "Baked at four, on the shelf by seven, gone by noon." {
       row {
         button.big "See the menu", to: "#menu"
@@ -117,6 +117,11 @@ get "/orders" {
       popup "Add to the menu" {
         subheading "Something new"
         form Bake, to: "/bakes"
+      }
+    }
+    if Order.count {
+      card {
+        chart Order, count: .bake?.name ?? "Surprise me", type: "bars", title: "What people want"
       }
     }
     columns 3 {

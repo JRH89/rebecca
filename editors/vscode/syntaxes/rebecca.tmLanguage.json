@@ -96,7 +96,7 @@
         },
         {
           "name": "keyword.control.rebecca",
-          "match": "(?<![$.\\w])(match|repeat|test|expect)\\b(?=\\s+[^:=\\s])"
+          "match": "(?<![$.\\w])(match|repeat|test|expect|every)\\b(?=\\s+[^:=\\s])"
         },
         {
           "name": "keyword.control.rebecca",
@@ -124,7 +124,7 @@
         },
         {
           "name": "support.function.element.rebecca",
-          "match": "(?<![$.\\w])(page|heading|subheading|text|muted|small|strong|code|quote|card|grid|columns|row|stack|center|narrow|box|list|item|badge|empty|spacer|divider|section|hero|alert|details|popup|stat|avatar|link|button|image|table|form|field|textarea|checkbox|select|submit|pagination|progress|children)\\b(?=\\s*[({\\\"'$\\[.]|\\s+[\\w-]|\\s*$)(?!\\s*(?:=|and\\b|or\\b|in\\b))"
+          "match": "(?<![$.\\w])(page|heading|subheading|text|muted|small|strong|code|quote|card|grid|columns|row|stack|center|narrow|box|list|item|badge|empty|spacer|divider|section|hero|alert|details|popup|stat|avatar|link|button|image|table|form|field|textarea|checkbox|select|submit|pagination|progress|chart|markdown|children)\\b(?=\\s*[({\\\"'$\\[.]|\\s+[\\w-]|\\s*$)(?!\\s*(?:=|and\\b|or\\b|in\\b))"
         },
         {
           "name": "support.function.builtin.rebecca",

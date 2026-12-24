@@ -272,6 +272,7 @@ pub enum BinOp {
     Mul,
     Div,
     Rem,
+    Pow,
     Eq,
     Ne,
     Lt,

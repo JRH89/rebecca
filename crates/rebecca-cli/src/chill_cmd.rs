@@ -1,5 +1,5 @@
 //! The commands people in the know use: `rebecca new`, `generate`, `eject`, `serve`, `test`,
-//! `styles`, `format`, `routes`, `db`, `edit`, `learn` and `chill`.
+//! `build`, `styles`, `format`, `routes`, `db`, `edit`, `learn` and `chill`.
 
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
@@ -21,7 +21,7 @@ use crate::scaffold;
 
 const GUIDE: &str = include_str!("../../../docs/.chill/GUIDE.md");
 
-fn paint(code: &str, text: &str) -> String {
+pub fn paint(code: &str, text: &str) -> String {
     if io::stderr().is_terminal() {
         format!("\x1b[{code}m{text}\x1b[0m")
     } else {
@@ -29,7 +29,7 @@ fn paint(code: &str, text: &str) -> String {
     }
 }
 
-fn fail(msg: impl AsRef<str>) -> ExitCode {
+pub fn fail(msg: impl AsRef<str>) -> ExitCode {
     eprintln!("{} {}", paint("31;1", "error"), msg.as_ref());
     ExitCode::FAILURE
 }
@@ -89,27 +89,10 @@ pub fn dispatch(cmd: &str, rest: &[String]) -> Option<ExitCode> {
             );
             ExitCode::SUCCESS
         }
-        "serve" | "s" | "server" => {
-            let mut port = 3000u16;
-            let mut explicit_port = false;
-            let mut dev = true;
-            let mut target = PathBuf::from(".");
-            let mut it = rest.iter();
-            while let Some(a) = it.next() {
-                match a.as_str() {
-                    "--port" | "-p" => match it.next().and_then(|p| p.parse().ok()) {
-                        Some(p) => {
-                            port = p;
-                            explicit_port = true;
-                        }
-                        None => return Some(fail("--port needs a number, like --port 8080")),
-                    },
-                    "--prod" | "--production" => dev = false,
-                    other => target = PathBuf::from(other),
-                }
-            }
-            start(&target, port, explicit_port, dev)
-        }
+        "serve" | "s" | "server" => match Serve::parse(rest) {
+            Ok(options) => start(&options),
+            Err(e) => fail(e),
+        },
         "routes" => {
             let target = rest
                 .first()
@@ -149,6 +132,7 @@ pub fn dispatch(cmd: &str, rest: &[String]) -> Option<ExitCode> {
                 Err(e) => fail(e),
             }
         }
+        "build" => crate::bundle::build(rest),
         "learn" => crate::learn::run(rest),
         "edit" | "e" => crate::editor::run(rest.first().map(PathBuf::from)),
         _ => return None,
@@ -300,37 +284,83 @@ fn generate(rest: &[String]) -> ExitCode {
     }
 }
 
-fn start(target: &Path, port: u16, explicit_port: bool, dev: bool) -> ExitCode {
-    let app = match App::open(target, dev) {
+/// How to serve an app: `rebecca serve [app] [--prod] [--public] [--port 8080]`.
+pub struct Serve {
+    pub target: PathBuf,
+    /// Without one it's 3000, or the next one that's free.
+    pub port: Option<u16>,
+    /// Let other computers open it too.
+    pub public: bool,
+    pub dev: bool,
+}
+
+impl Serve {
+    pub fn parse(args: &[String]) -> Result<Serve, String> {
+        let mut options = Serve {
+            target: PathBuf::from("."),
+            port: None,
+            public: false,
+            dev: true,
+        };
+        let mut args = args.iter();
+        while let Some(a) = args.next() {
+            match a.as_str() {
+                "--port" | "-p" => {
+                    let port = args.next().and_then(|p| p.parse().ok());
+                    options.port = Some(port.ok_or("--port needs a number, like --port 8080")?);
+                }
+                "--public" => options.public = true,
+                "--prod" | "--production" => options.dev = false,
+                other if other.starts_with('-') => {
+                    return Err(format!(
+                        "There's no `{other}` here. Try --prod, --public or --port 8080."
+                    ))
+                }
+                other => options.target = PathBuf::from(other),
+            }
+        }
+        Ok(options)
+    }
+}
+
+/// This computer's address on its own network, like 192.168.1.20. Nothing is sent to find it.
+fn network_address() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+pub fn start(options: &Serve) -> ExitCode {
+    let dev = options.dev;
+    let app = match App::open(&options.target, dev) {
         Ok(app) => Arc::new(app),
         Err(e) => {
             eprintln!("{e}");
             return fail("The app didn't start. Fix the problem above and try again.");
         }
     };
-    let custom_bind = std::env::var("REBECCA_BIND").ok();
-    let (listener, actual_addr, actual_port) = if let Some(bind) = custom_bind {
-        match std::net::TcpListener::bind(&bind) {
-            Ok(l) => {
-                let p = l.local_addr().map(|a| a.port()).unwrap_or(port);
-                (l, bind, p)
-            }
-            Err(e) => {
-                return fail(format!(
-                    "Couldn't listen on {bind}: {e}. Is something else using port {port}?"
-                ));
-            }
-        }
-    } else {
-        match bind_available("127.0.0.1", port, !explicit_port) {
-            Ok((l, actual_port)) => (l, format!("127.0.0.1:{actual_port}"), actual_port),
-            Err(e) => {
-                return fail(format!(
-                    "Couldn't listen on 127.0.0.1:{port}: {e}. Try --port {}.",
-                    port.saturating_add(1)
-                ));
-            }
-        }
+    // Places that host apps say which port to use, and expect it to be open to them.
+    let given = std::env::var("PORT").ok().filter(|_| !dev);
+    let given: Option<u16> = given.and_then(|p| p.parse().ok());
+    let port = options.port.or(given).unwrap_or(3000);
+    let public = options.public || options.port.is_none() && given.is_some();
+    let host = if public { "0.0.0.0" } else { "127.0.0.1" };
+    let any_port = options.port.is_none() && given.is_none();
+    let bound = match std::env::var("REBECCA_BIND") {
+        Ok(bind) => std::net::TcpListener::bind(&bind)
+            .map(|l| (l, None))
+            .map_err(|e| format!("Couldn't listen on {bind}: {e}.")),
+        Err(_) => bind_available(host, port, any_port)
+            .map(|(l, actual)| (l, Some(actual)))
+            .map_err(|e| {
+                let next = port.saturating_add(1);
+                format!("Couldn't listen on port {port}: {e}. Try --port {next}.")
+            }),
+    };
+    let (listener, actual) = match bound {
+        Ok(bound) => bound,
+        Err(e) => return fail(e),
     };
     eprintln!(
         "\n  {}  {}",
@@ -344,20 +374,29 @@ fn start(target: &Path, port: u16, explicit_port: bool, dev: bool) -> ExitCode {
             }
         )
     );
-    if actual_port != port {
-        eprintln!(
-            "  {}",
-            paint(
-                "33",
-                &format!("Port {port} is busy, using {actual_port} instead.")
-            )
-        );
+    if let Some(actual) = actual.filter(|p| *p != port) {
+        let note = format!("Port {port} is busy, using {actual} instead.");
+        eprintln!("  {}", paint("33", &note));
     }
-    eprintln!(
-        "  {}  {}\n",
-        paint("1", "→"),
-        paint("36;4", &format!("http://{actual_addr}"))
-    );
+    let link = |address: &str| paint("36;4", &format!("http://{address}"));
+    let arrow = paint("1", "→");
+    match (listener.local_addr(), actual) {
+        (Ok(at), Some(port)) => {
+            let here = if public {
+                "localhost".into()
+            } else {
+                at.ip().to_string()
+            };
+            eprintln!("  {arrow}  {}", link(&format!("{here}:{port}")));
+            if let Some(ip) = network_address().filter(|_| public) {
+                let note = paint("2", "from your phone, or anything else on this network");
+                eprintln!("  {arrow}  {}  {note}", link(&format!("{ip}:{port}")));
+            }
+            eprintln!();
+        }
+        (Ok(at), None) => eprintln!("  {arrow}  {}\n", link(&at.to_string())),
+        (Err(e), _) => return fail(e.to_string()),
+    }
     if dev {
         eprintln!(
             "  {}\n",
@@ -396,7 +435,12 @@ pub fn run_file(cmd: &str, path: &Path, source: &str) -> ExitCode {
         .iter()
         .any(|s| matches!(s, Stmt::Route(_) | Stmt::Resource(..)))
     {
-        return start(path, 3000, false, true);
+        return start(&Serve {
+            target: path.to_path_buf(),
+            port: None,
+            public: false,
+            dev: true,
+        });
     }
     // Nothing to visit, but there's work to keep doing.
     if parsed.program.iter().any(|s| matches!(s, Stmt::Every(_))) {

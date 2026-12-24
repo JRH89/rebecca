@@ -51,6 +51,11 @@ pub const ELEMENT_DOCS: &[Doc] = &[
         "narrow { ... }",
         "A slim column in the middle. Good for forms.",
     ),
+    (
+        "live",
+        "live { ... }",
+        "Keeps what's inside up to date, for everyone looking, whenever something changes.",
+    ),
     ("box", "box { ... }", "A softly tinted box."),
     (
         "list",
@@ -888,7 +893,7 @@ mod tests {
                 None => blocks.push(String::new()),
             }
         }
-        let not_code = ["rebecca ", "error ", "Tab ", "len ", "clamp", "  "];
+        let not_code = ["rebecca ", "./", "error ", "Tab ", "len ", "clamp", "  "];
         blocks.retain(|b| {
             let b = b.trim_start_matches('\n');
             !b.trim().is_empty() && !not_code.iter().any(|n| b.starts_with(n))

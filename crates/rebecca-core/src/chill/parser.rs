@@ -3,8 +3,10 @@
 use std::sync::Arc;
 
 use super::ast::*;
+use super::interp::UI_BUILTINS;
 use super::lexer::{lex, lex_at, lex_style, StrPart, Tok, Token};
 use super::style;
+use super::value::format_num;
 use crate::span::Span;
 
 pub const ROUTE_METHODS: &[&str] = &["get", "post", "put", "patch", "delete"];
@@ -53,28 +55,58 @@ const FOREIGN: &[(&str, &str)] = &[
     ("let", "Variables don't need `let`. Write `$x = 1`."),
     ("const", "Variables don't need `const`. Write `$x = 1`."),
     ("var", "Variables don't need `var`. Write `$x = 1`."),
-    (
-        "function",
-        "Functions start with `fn`, like `fn greet($name) { ... }`.",
-    ),
-    (
-        "def",
-        "Functions start with `fn`, like `fn greet($name) { ... }`.",
-    ),
-    (
-        "func",
-        "Functions start with `fn`, like `fn greet($name) { ... }`.",
-    ),
+    ("function", FUNCTIONS),
+    ("def", FUNCTIONS),
+    ("func", FUNCTIONS),
     ("elif", "Write `else if`."),
     ("elsif", "Write `else if`."),
     ("elseif", "Write `else if`."),
     ("foreach", "Write `for $item in $list { ... }`."),
-    ("switch", "Write `match $x { \"a\" => ..., else => ... }`."),
     (
-        "class",
-        "Use `model Post { ... }` for saved data, or a record like `{ name: \"Ada\" }`.",
+        "loop",
+        "Write `repeat 3 { ... }`, or `while true { ... }` to go on until a `break`.",
     ),
+    ("until", "Write `while not $done { ... }`."),
+    (
+        "do",
+        "Write `while true { ... }`, with `if $done { break }` inside.",
+    ),
+    ("switch", "Write `match $x { \"a\" => ..., else => ... }`."),
+    ("class", RECORDS),
+    ("struct", RECORDS),
+    ("interface", RECORDS),
+    (
+        "enum",
+        "Use text, like `\"open\"`, or a field with `choice(\"open\", \"closed\")`.",
+    ),
+    ("use", BUILT_IN),
+    ("require", BUILT_IN),
+    ("include", BUILT_IN),
+    ("from", BUILT_IN),
+    ("await", "Nothing needs `await` here. Leave it out."),
+    ("async", "Nothing needs `async` here. Leave it out."),
+    (
+        "assert",
+        "Write `expect $x == 3`, inside a `test \"...\" { }`.",
+    ),
+    (
+        "delete",
+        "Write `$record.remove(\"name\")`, or `$post.delete()` for something saved.",
+    ),
+    (
+        "del",
+        "Write `$record.remove(\"name\")`, or `$post.delete()` for something saved.",
+    ),
+    ("unset", "Write `$record.remove(\"name\")`, or `$x = null`."),
 ];
+const FUNCTIONS: &str = "Functions start with `fn`, like `fn greet($name) { ... }`.";
+const RECORDS: &str =
+    "Use `model Post { ... }` for saved data, or a record like `{ name: \"Ada\" }`.";
+const BUILT_IN: &str =
+    "What's built in is always there. For a file of your own, write `import \"helpers.rebecca\"`.";
+const BRACES: &str =
+    "What belongs together goes between `{` and `}`, like `if $x > 3 { print $x }`.";
+const PICK_ONE: &str = "To choose between two values, write `$x > 3 ? \"big\" : \"small\"`.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Diagnostic {
@@ -95,7 +127,7 @@ pub fn parse(src: &str) -> Parsed {
     for e in lex_errors {
         p.errors.push(Diagnostic {
             message: e.message,
-            hint: None,
+            hint: e.hint,
             span: e.span,
         });
     }
@@ -181,10 +213,13 @@ fn describe(tok: &Tok) -> String {
         Tok::Plus => "`+`".into(),
         Tok::Minus => "`-`".into(),
         Tok::Star => "`*`".into(),
+        Tok::Power => "`**`".into(),
         Tok::Slash => "`/`".into(),
         Tok::Lt => "`<`".into(),
         Tok::Gt => "`>`".into(),
         Tok::Percent => "`%`".into(),
+        Tok::LtEq => "`<=`".into(),
+        Tok::GtEq => "`>=`".into(),
         other => format!("`{}`", format!("{other:?}").to_lowercase()),
     }
 }
@@ -216,6 +251,11 @@ impl Parser {
         }
         t
     }
+    /// The token `n` before the next one.
+    fn before(&self, n: usize) -> &Tok {
+        &self.tokens[self.pos.saturating_sub(n)].tok
+    }
+
     fn at(&self, tok: &Tok) -> bool {
         std::mem::discriminant(self.peek()) == std::mem::discriminant(tok)
     }
@@ -307,7 +347,22 @@ impl Parser {
 
     fn block_body(&mut self) -> PResult<Block> {
         let open = self.span();
-        self.expect(Tok::LBrace, "`{` to start a block")?;
+        if !self.at(&Tok::LBrace) {
+            let hint = match self.peek() {
+                Tok::Eq => "Use `==` to compare.",
+                Tok::Ellipsis => "A range has two dots: `1..5` is 1, 2, 3, 4 and 5.",
+                Tok::Ident(w) if w == "between" => "Write `if 1 <= $x <= 9 { ... }`.",
+                _ => BRACES,
+            };
+            let found = describe(self.peek());
+            self.error(
+                open,
+                format!("Expected `{{` to start a block, found {found}."),
+                Some(hint),
+            );
+            return Err(());
+        }
+        self.advance();
         let mut out = Vec::new();
         loop {
             self.skip_newlines();
@@ -336,12 +391,59 @@ impl Parser {
         }
         let span = self.span();
         let found = describe(self.peek());
-        self.error(
-            span,
-            format!("Unexpected {found} here."),
-            Some("Put each statement on its own line."),
-        );
+        let hint = self.why_not_here();
+        self.error(span, format!("Didn't expect {found} here."), Some(&hint));
         Err(())
+    }
+
+    /// Whether `word` comes later on this line.
+    fn later(&self, tok: &Tok) -> bool {
+        (0..)
+            .map(|n| self.peek_at(n))
+            .take_while(|t| !matches!(t, Tok::Newline | Tok::Eof))
+            .any(|t| t == tok)
+    }
+
+    /// What someone probably meant when a statement goes on after it should have ended.
+    fn why_not_here(&self) -> String {
+        let before = &self.tokens[self.pos.saturating_sub(1)];
+        let here = self.span();
+        let touching =
+            before.span.line == here.line && before.span.col + before.span.len == here.col;
+        let value = |t: &Tok| {
+            matches!(
+                t,
+                Tok::Str(_) | Tok::Num(_) | Tok::Var(_) | Tok::True | Tok::False | Tok::Null
+            )
+        };
+        match (&before.tok, self.peek()) {
+            (_, Tok::If) if self.later(&Tok::Else) => PICK_ONE.into(),
+            (_, Tok::If | Tok::Unless | Tok::While | Tok::For) => {
+                "This part goes first, like `if $x > 3 { print $x }`.".into()
+            }
+            (Tok::Ident(f), Tok::Str(_)) if touching => {
+                format!("Leave out the `{f}`. `{{...}}` works in every text.")
+            }
+            (Tok::Ident(w), _) if w == "new" => "Leave out `new`.".into(),
+            (Tok::Ident(f), t) if value(t) => {
+                format!("Inside a line, a call needs brackets: `{f}(...)`.")
+            }
+            (Tok::Var(a), Tok::Ident(b)) if matches!(self.peek_at(1), Tok::Eq) => {
+                format!("Names can't have spaces. Write `${a}_{b}`.")
+            }
+            (Tok::Var(a), Tok::Comma) if matches!(self.peek_at(1), Tok::Var(_)) => {
+                format!("Give each one its own line, like `${a} = $list[0]`.")
+            }
+            (t, Tok::Comma) if value(t) => {
+                "A list goes in square brackets, like `[1, 2, 3]`.".into()
+            }
+            (Tok::MinusMinus, _) => "Comments start with `#`.".into(),
+            (_, Tok::Eq) => "Set one thing at a time, each on its own line.".into(),
+            (t, next) if value(next) && (value(t) || matches!(t, Tok::RParen | Tok::RBracket)) => {
+                "Put a comma between them, or put the value in the text: `\"Hi {$name}\"`.".into()
+            }
+            _ => "Put each statement on its own line.".into(),
+        }
     }
 
     fn statement(&mut self) -> PResult<Stmt> {
@@ -366,6 +468,14 @@ impl Parser {
     fn statement_kind(&mut self) -> PResult<Stmt> {
         let span = self.span();
         match self.peek().clone() {
+            Tok::Minus if matches!(self.peek_at(1), Tok::Minus) => {
+                self.error(
+                    span,
+                    "Didn't expect `--` here.",
+                    Some("Comments start with `#`."),
+                );
+                Err(())
+            }
             Tok::If => self.if_stmt(),
             Tok::Unless => {
                 self.advance();
@@ -405,13 +515,26 @@ impl Parser {
                 self.advance();
                 let body = self.block()?;
                 self.skip_newlines();
-                self.expect(Tok::Catch, "`catch` after `try { ... }`")?;
+                if !self.eat(&Tok::Catch) {
+                    let found = describe(self.peek());
+                    let at = self.span();
+                    self.error(
+                        at,
+                        format!("Expected `catch` after `try {{ ... }}`, found {found}."),
+                        Some("Write `try { ... } catch $problem { ... }`."),
+                    );
+                    return Err(());
+                }
+                let brackets = self.eat(&Tok::LParen);
                 let catch_var = if let Tok::Var(v) = self.peek().clone() {
                     self.advance();
                     Some(v)
                 } else {
                     None
                 };
+                if brackets {
+                    self.expect(Tok::RParen, "`)`")?;
+                }
                 let catch_body = self.block()?;
                 Ok(Stmt::TryCatch {
                     body,
@@ -422,6 +545,15 @@ impl Parser {
             }
             Tok::Throw => {
                 self.advance();
+                if matches!(self.peek(), Tok::Ident(w) if w == "new") {
+                    let at = self.span();
+                    self.error(
+                        at,
+                        "Errors are just text here.",
+                        Some("Write `throw \"What went wrong\"`."),
+                    );
+                    return Err(());
+                }
                 let expr = self.expr()?;
                 self.end_statement()?;
                 Ok(Stmt::Throw(expr, span))
@@ -447,7 +579,7 @@ impl Parser {
                                 "Expected a file path string after `import`, found {}.",
                                 describe(&other)
                             ),
-                            Some("Write `import \"helpers.rebecca\"`."),
+                            Some(BUILT_IN),
                         );
                         Err(())
                     }
@@ -458,6 +590,10 @@ impl Parser {
             Tok::Ident(word) if word == "repeat" && self.starts_repeat() => {
                 self.advance();
                 let count = self.expr()?;
+                // `repeat 3 times { ... }` reads well too.
+                if matches!(self.peek(), Tok::Ident(w) if w == "times") {
+                    self.advance();
+                }
                 let body = self.block()?;
                 Ok(Stmt::Repeat { count, body, span })
             }
@@ -470,8 +606,7 @@ impl Parser {
                 Ok(Stmt::Expect(e, span))
             }
             Tok::Ident(word)
-                if FOREIGN.iter().any(|(w, _)| *w == word)
-                    && matches!(self.peek_at(1), Tok::Ident(_) | Tok::Var(_)) =>
+                if FOREIGN.iter().any(|(w, _)| *w == word) && self.starts_foreign(&word) =>
             {
                 let hint = FOREIGN.iter().find(|(w, _)| *w == word).map(|(_, h)| *h);
                 self.error(span, format!("Rebecca doesn't have `{word}`."), hint);
@@ -484,6 +619,27 @@ impl Parser {
                 self.route(name)
             }
             _ => self.expr_statement(),
+        }
+    }
+
+    /// Whether a word from another language is used like there, and isn't the name of a function.
+    fn starts_foreign(&self, word: &str) -> bool {
+        let own = self
+            .tokens
+            .windows(2)
+            .any(|t| t[0].tok == Tok::Fn && matches!(&t[1].tok, Tok::Ident(n) if n == word));
+        match self.peek_at(1) {
+            _ if own => false,
+            Tok::Ident(w) => w != "is",
+            Tok::Var(_) => true,
+            Tok::Str(_) if word == "delete" => false,
+            Tok::LParen => {
+                matches!(word, "foreach" | "elif" | "elsif" | "elseif" | "switch")
+                    && self.brace_after_parens(1)
+            }
+            Tok::LBrace => matches!(word, "do" | "loop"),
+            Tok::Num(_) | Tok::Str(_) | Tok::Not | Tok::True | Tok::False => true,
+            _ => false,
         }
     }
 
@@ -515,6 +671,18 @@ impl Parser {
     fn for_stmt(&mut self) -> PResult<Stmt> {
         let span = self.span();
         self.advance();
+        let wrong = match self.peek() {
+            Tok::LParen => {
+                Some("Write `for $i in 0..9 { ... }` to count, or `for $item in $list { ... }`.")
+            }
+            Tok::Ident(w) if w == "each" => Some("Leave out `each`: `for $item in $list { ... }`."),
+            _ => None,
+        };
+        if wrong.is_some() {
+            let at = self.span();
+            self.error(at, "This loop needs a variable first.", wrong);
+            return Err(());
+        }
         let first = self.var_name("a loop variable like `$item`")?;
         let (index, var) = if self.eat(&Tok::Comma) {
             (Some(first), self.var_name("a second loop variable")?)
@@ -548,10 +716,14 @@ impl Parser {
         }
         let span = self.span();
         let found = describe(self.peek());
+        let hint = match self.peek() {
+            Tok::Ident(n) => format!("Variables start with `$`, like `${n}`."),
+            _ => "Variables start with `$`.".into(),
+        };
         self.error(
             span,
             format!("Expected {what}, found {found}."),
-            Some("Variables start with `$`."),
+            Some(&hint),
         );
         Err(())
     }
@@ -1296,6 +1468,11 @@ impl Parser {
 
     /// Whether the `(...)` that starts `n` tokens ahead is followed by a `{`.
     fn brace_after_parens(&self, n: usize) -> bool {
+        matches!(self.after_parens(n), Some(Tok::LBrace))
+    }
+
+    /// What comes after the `(...)` that starts `n` tokens ahead, if it ends on this line.
+    fn after_parens(&self, n: usize) -> Option<&Tok> {
         let mut depth = 0;
         let mut i = n;
         loop {
@@ -1304,10 +1481,10 @@ impl Parser {
                 Tok::RParen => {
                     depth -= 1;
                     if depth == 0 {
-                        return matches!(self.peek_at(i + 1), Tok::LBrace);
+                        return Some(self.peek_at(i + 1));
                     }
                 }
-                Tok::Eof | Tok::Newline => return false,
+                Tok::Eof | Tok::Newline => return None,
                 _ => {}
             }
             i += 1;
@@ -1329,11 +1506,24 @@ impl Parser {
         while matches!(self.peek_at(n), Tok::Dot) && matches!(self.peek_at(n + 1), Tok::Ident(_)) {
             n += 2;
         }
-        let gap = {
-            let at = |i: usize| self.tokens[(self.pos + i).min(self.tokens.len() - 1)].span;
-            at(n - 1).col + at(n - 1).len < at(n).col
-        };
+        let at = |i: usize| self.tokens[(self.pos + i).min(self.tokens.len() - 1)].span;
+        let gap = at(n - 1).col + at(n - 1).len < at(n).col;
         match self.peek_at(n) {
+            // `$user.name is "Ada"`
+            Tok::Ident(w) if w == "is" && !matches!(self.peek_at(n + 1), Tok::Colon) => false,
+            // `print -5` and `print !$x`, but not `$a.b - 5`.
+            Tok::Minus | Tok::Bang => {
+                gap && !on_var
+                    && at(n).col + at(n).len == at(n + 1).col
+                    && at(n).line == at(n + 1).line
+            }
+            // `print (1 + 2) * 3` prints 9: with a space, those brackets belong to the sum.
+            Tok::LParen => {
+                gap && n == 1
+                    && (matches!(root.as_str(), "print" | "debug")
+                        || UI_BUILTINS.contains(&root.as_str()))
+                    && self.after_parens(n).is_some_and(goes_on)
+            }
             Tok::Str(_)
             | Tok::Num(_)
             | Tok::Var(_)
@@ -1483,11 +1673,21 @@ impl Parser {
         );
         let bare = root_name(&target).map(String::from);
         if !assignable || bare.is_some() {
+            let hint = match (&target, bare) {
+                (_, Some(n)) => Some(format!("Did you mean `${n}`? Variables start with `$`.")),
+                // `$my-name = 1`
+                (Expr::Binary { left, right, .. }, _) => match (&**left, &**right) {
+                    (Expr::Var(a, _), Expr::Ident(b, _)) => {
+                        Some(format!("Names can't have a `-`. Write `${a}_{b}`."))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
             self.error(
                 target.span(),
                 "You can only assign to a variable, a field or a list item.",
-                bare.map(|n| format!("Did you mean `${n}`? Variables start with `$`."))
-                    .as_deref(),
+                hint.as_deref(),
             );
             return Err(());
         }
@@ -1535,10 +1735,16 @@ impl Parser {
                 };
             }
             _ if block.is_some() => {
+                let times = match &expr {
+                    Expr::Member { object, name, .. } if name == "times" => written(object),
+                    _ => None,
+                };
                 self.error(
                     span,
                     "Only elements and functions can have a `{ ... }` block.",
-                    None,
+                    times
+                        .map(|n| format!("Write `repeat {n} {{ ... }}`."))
+                        .as_deref(),
                 );
                 return Err(());
             }
@@ -1556,13 +1762,41 @@ impl Parser {
             let span = self.span();
             self.advance();
             let to = self.binary(0)?;
+            if let (Expr::Num(a, _), Expr::Num(b, _)) = (&cond, &to) {
+                if a > b {
+                    let hint = format!("To count down, write `({b}..{a}).reverse`.");
+                    self.error(
+                        span,
+                        "This range is empty, because it counts up.",
+                        Some(&hint),
+                    );
+                }
+            }
             cond = Expr::Range {
                 from: Box::new(cond),
                 to: Box::new(to),
                 span,
             };
         }
+        if self.at(&Tok::Ellipsis) {
+            let at = self.span();
+            self.error(
+                at,
+                "A range has two dots.",
+                Some("`1..5` is 1, 2, 3, 4 and 5."),
+            );
+            return Err(());
+        }
         if self.eat(&Tok::Question) {
+            if self.at(&Tok::Colon) {
+                let at = self.span();
+                self.error(
+                    at,
+                    "Something is missing between `?` and `:`.",
+                    Some("For a value to use when there isn't one, write `$x ?? \"nothing\"`."),
+                );
+                return Err(());
+            }
             let then = self.expr()?;
             self.expect(Tok::Colon, "`:` in this `? :` expression")?;
             let otherwise = self.expr()?;
@@ -1584,6 +1818,11 @@ impl Parser {
             Tok::Not if matches!(self.peek_at(1), Tok::In) => (BinOp::NotIn, 4),
             Tok::Or => (BinOp::Or, 1),
             Tok::And => (BinOp::And, 2),
+            Tok::Ident(w) if w == "is" => match self.peek_at(1) {
+                Tok::Not => (BinOp::Ne, 3),
+                Tok::Colon => return None,
+                _ => (BinOp::Eq, 3),
+            },
             Tok::EqEq => (BinOp::Eq, 3),
             Tok::BangEq => (BinOp::Ne, 3),
             Tok::Lt => (BinOp::Lt, 4),
@@ -1606,12 +1845,38 @@ impl Parser {
                 break;
             }
             let span = self.span();
-            self.advance();
-            if op == BinOp::NotIn {
+            let word = matches!(self.advance().tok, Tok::Ident(_));
+            if op == BinOp::NotIn || word && op == BinOp::Ne {
                 self.advance();
             }
             self.skip_newlines();
+            let right_at = self.span();
             let right = self.binary(prec)?;
+            self.check_always_true(&left, op, &right, right_at);
+            // `1 < $x < 9` means both.
+            if let Expr::Binary {
+                op: first,
+                right: middle,
+                ..
+            } = &left
+            {
+                let order = |op| matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+                if order(*first) && order(op) && written(middle).is_some() {
+                    let second = Expr::Binary {
+                        left: middle.clone(),
+                        op,
+                        right: Box::new(right),
+                        span,
+                    };
+                    left = Expr::Binary {
+                        left: Box::new(left),
+                        op: BinOp::And,
+                        right: Box::new(second),
+                        span,
+                    };
+                    continue;
+                }
+            }
             left = Expr::Binary {
                 left: Box::new(left),
                 op,
@@ -1622,8 +1887,58 @@ impl Parser {
         Ok(left)
     }
 
+    /// `$x == 5 or 6` is true whatever `$x` is, which nobody means.
+    fn check_always_true(&mut self, left: &Expr, op: BinOp, right: &Expr, at: Span) {
+        if !matches!(op, BinOp::Or | BinOp::And) || !matches!(right, Expr::Num(..) | Expr::Str(..))
+        {
+            return;
+        }
+        let mut last = left;
+        while let Expr::Binary {
+            op: inner, right, ..
+        } = last
+        {
+            if *inner != op {
+                break;
+            }
+            last = right;
+        }
+        let Expr::Binary {
+            left: what,
+            op: test @ (BinOp::Eq | BinOp::Ne),
+            right: first,
+            ..
+        } = last
+        else {
+            return;
+        };
+        let (Some(what), Some(first), Some(second)) =
+            (written(what), written(first), written(right))
+        else {
+            return;
+        };
+        let word = if op == BinOp::Or { "or" } else { "and" };
+        let hint = match (test, op) {
+            (BinOp::Eq, _) => format!("Write `{what} in [{first}, {second}]`."),
+            _ => format!("Write `{what} not in [{first}, {second}]`."),
+        };
+        self.error(
+            at,
+            format!("`{word} {second}` doesn't compare {second} with anything."),
+            Some(&hint),
+        );
+    }
+
     fn unary(&mut self) -> PResult<Expr> {
         let span = self.span();
+        // `-5.abs` is about the number -5.
+        if let (Tok::Minus, Tok::Num(n), Tok::Dot) = (self.peek(), self.peek_at(1), self.peek_at(2))
+        {
+            let n = -*n;
+            self.advance();
+            self.advance();
+            return self.postfix_of(Expr::Num(n, span));
+        }
         if self.eat(&Tok::Minus) {
             let e = self.unary()?;
             return Ok(Expr::Unary {
@@ -1640,11 +1955,27 @@ impl Parser {
                 span,
             });
         }
-        self.postfix()
+        let e = self.postfix()?;
+        if self.at(&Tok::Power) {
+            self.advance();
+            self.skip_newlines();
+            let right = self.unary()?;
+            return Ok(Expr::Binary {
+                left: Box::new(e),
+                op: BinOp::Pow,
+                right: Box::new(right),
+                span,
+            });
+        }
+        Ok(e)
     }
 
     fn postfix(&mut self) -> PResult<Expr> {
-        let mut e = self.primary()?;
+        let e = self.primary()?;
+        self.postfix_of(e)
+    }
+
+    fn postfix_of(&mut self, mut e: Expr) -> PResult<Expr> {
         // After one `?.`, the rest of the chain is safe too.
         let mut safe = false;
         loop {
@@ -1680,10 +2011,13 @@ impl Parser {
                         keyword_text(other).unwrap().to_string()
                     }
                     other => {
+                        let hint = matches!(other, Tok::Str(_) | Tok::Var(_)).then_some(
+                            "To join text, use `+`, or put the value inside: `\"Hi {$name}\"`.",
+                        );
                         self.error(
                             span,
                             format!("Expected a name after `.`, found {}.", describe(other)),
-                            None,
+                            hint,
                         );
                         return Err(());
                     }
@@ -1696,7 +2030,24 @@ impl Parser {
                 };
             } else if self.at(&Tok::LBracket) {
                 self.advance();
+                if self.at(&Tok::RBracket) {
+                    self.error(
+                        span,
+                        "Which one? There's nothing between `[` and `]`.",
+                        Some("`$list[0]` is the first. To add one, write `$list.push(4)`."),
+                    );
+                    return Err(());
+                }
                 let index = self.expr()?;
+                if self.at(&Tok::Colon) {
+                    let at = self.span();
+                    self.error(
+                        at,
+                        "Part of a list is written with two dots.",
+                        Some("`$list[0..2]` is the first three."),
+                    );
+                    return Err(());
+                }
                 self.expect(Tok::RBracket, "`]`")?;
                 e = Expr::Index {
                     object: Box::new(e),
@@ -1848,11 +2199,27 @@ impl Parser {
             Tok::False => Expr::Bool(false, span),
             Tok::Null => Expr::Null(span),
             Tok::Var(n) => Expr::Var(n, span),
-            Tok::Ident(n) => Expr::Ident(n, span),
+            Tok::Ident(n) => {
+                if self.at(&Tok::FatArrow) {
+                    let hint = format!("Variables start with `$`, like `${n} => ...`.");
+                    self.error(span, format!("`{n}` isn't a variable."), Some(&hint));
+                    return Err(());
+                }
+                Expr::Ident(n, span)
+            }
             Tok::Str(parts) => self.string(parts, span)?,
             Tok::Color(c) => Expr::Str(vec![StrPiece::Lit(c)], span),
             Tok::LParen => {
                 let e = self.expr()?;
+                if self.at(&Tok::Comma) {
+                    let at = self.span();
+                    self.error(
+                        at,
+                        "Didn't expect a comma here.",
+                        Some("A list goes in square brackets, like `[1, 2, 3]`."),
+                    );
+                    return Err(());
+                }
                 self.expect(Tok::RParen, "`)`")?;
                 e
             }
@@ -1868,6 +2235,19 @@ impl Parser {
                     if !self.eat(&Tok::Comma) {
                         break;
                     }
+                }
+                let hint = match self.peek() {
+                    Tok::For => Some("Write `$list.map($x => $x * 2)`."),
+                    Tok::FatArrow => {
+                        Some("Names with values go in a record: `{ name: \"Ada\", age: 36 }`.")
+                    }
+                    _ => None,
+                };
+                if hint.is_some() {
+                    let at = self.span();
+                    let found = describe(self.peek());
+                    self.error(at, format!("Didn't expect {found} in a list."), hint);
+                    return Err(());
                 }
                 self.expect(Tok::RBracket, "`]` to close the list")?;
                 Expr::List(items, span)
@@ -1908,7 +2288,18 @@ impl Parser {
                             return Err(());
                         }
                     };
-                    self.expect(Tok::Colon, "`:` after the key")?;
+                    if self.at(&Tok::Eq) || self.at(&Tok::FatArrow) {
+                        let at = self.span();
+                        let hint = format!("Write `{{ {key}: ... }}`.");
+                        self.error(
+                            at,
+                            "Records use `:` between a name and its value.",
+                            Some(&hint),
+                        );
+                        self.advance();
+                    } else {
+                        self.expect(Tok::Colon, "`:` after the key")?;
+                    }
                     self.skip_newlines();
                     let value = self.expr()?;
                     fields.push((key, value));
@@ -1926,6 +2317,15 @@ impl Parser {
                         Some("Something is missing at the end of this line.")
                     }
                     Tok::Eq => Some("Use `==` to compare."),
+                    Tok::Star | Tok::Slash | Tok::Dot => {
+                        Some("Something is missing before it, like the `$x` in `$x => $x * 2`.")
+                    }
+                    Tok::Gt if matches!(self.before(2), Tok::Lt) => {
+                        Some("Write `!=` for \"isn't the same\".")
+                    }
+                    Tok::Gt if matches!(self.before(2), Tok::Minus) => {
+                        Some("Small functions use `=>`, like `$x => $x * 2`.")
+                    }
                     _ => None,
                 };
                 self.error(
@@ -1950,7 +2350,7 @@ impl Parser {
                     for e in errs {
                         sub.errors.push(Diagnostic {
                             message: e.message,
-                            hint: None,
+                            hint: e.hint,
                             span: e.span,
                         });
                     }
@@ -1969,6 +2369,53 @@ impl Parser {
             }
         }
         Ok(Expr::Str(pieces, span))
+    }
+}
+
+/// Whether a value can't end before this.
+fn goes_on(tok: &Tok) -> bool {
+    matches!(
+        tok,
+        Tok::Question
+            | Tok::QuestionQuestion
+            | Tok::QuestionDot
+            | Tok::Dot
+            | Tok::DotDot
+            | Tok::Comma
+            | Tok::Plus
+            | Tok::Minus
+            | Tok::Star
+            | Tok::Power
+            | Tok::Slash
+            | Tok::Percent
+            | Tok::EqEq
+            | Tok::BangEq
+            | Tok::Lt
+            | Tok::LtEq
+            | Tok::Gt
+            | Tok::GtEq
+            | Tok::And
+            | Tok::Or
+            | Tok::In
+    ) || matches!(tok, Tok::Ident(w) if w == "is")
+}
+
+/// A value that's written out, as people would write it.
+fn written(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Num(n, _) => Some(format_num(*n)),
+        Expr::Str(pieces, _) => match pieces.as_slice() {
+            [StrPiece::Lit(s)] => Some(format!("\"{s}\"")),
+            _ => None,
+        },
+        Expr::Var(n, _) => Some(format!("${n}")),
+        Expr::Member {
+            object,
+            name,
+            safe: false,
+            ..
+        } => Some(format!("{}.{name}", written(object)?)),
+        _ => None,
     }
 }
 
@@ -2106,6 +2553,91 @@ get "/" {
         assert!(first_error("model A { title text }")
             .1
             .contains("title: text"));
+    }
+
+    /// One mistake, one error, and a hint that has the answer in it.
+    #[test]
+    fn wrong_guesses_get_the_answer() {
+        for (code, answer) in [
+            ("if $x = 5 { }", "=="),
+            ("if $x > 3: print 1", "{ print $x }"),
+            ("if $x > 3 then print 1", "{ print $x }"),
+            ("if $x { } elif $x > 3 { }", "else if"),
+            ("if $x { } elseif ($x > 3) { }", "else if"),
+            ("print 5 if $x", "goes first"),
+            ("print \"a\" if $x else \"b\"", "? \"big\" : \"small\""),
+            ("print if $x { 1 } else { 2 }", "? \"big\" : \"small\""),
+            ("if $x == 5 or 6 { }", "$x in [5, 6]"),
+            (
+                "if $u.name != \"a\" and \"b\" { }",
+                "$u.name not in [\"a\", \"b\"]",
+            ),
+            ("foreach ($l as $x) { }", "for $item in $list"),
+            ("for x in [1] { }", "$x"),
+            ("for each $x in [1] { }", "each"),
+            ("for $i in 0...3 { }", "1..5"),
+            ("for $i in 5..1 { }", "(1..5).reverse"),
+            ("loop { }", "while true"),
+            ("do { } while $x", "while true"),
+            ("3.times { }", "repeat 3"),
+            ("-- a comment", "#"),
+            ("print 5 <> 3", "!="),
+            ("print 2 ^ 8", "**"),
+            ("print $x & 1", "and"),
+            ("print $x ?: 3", "??"),
+            ("print \"a\" . \"b\"", "+"),
+            ("print \"x is \" $x", "comma"),
+            ("print f\"hi {$x}\"", "Leave out the `f`"),
+            ("print upper \"hi\"", "upper(...)"),
+            ("$l[] = 4", "push"),
+            ("print $l[0:2]", "0..2"),
+            ("$l = (1, 2)", "[1, 2, 3]"),
+            ("$l = 1, 2", "[1, 2, 3]"),
+            ("$l = [\"a\" => 1]", "{ name:"),
+            ("$l = [$x * 2 for $x in $y]", ".map("),
+            ("$u = { name = \"A\" }", "{ name: ... }"),
+            ("$f = $x -> $x * 2", "=>"),
+            ("$l.map(x => x * 2)", "$x =>"),
+            ("$l.map(* 2)", "$x => $x * 2"),
+            ("$my-name = 1", "$my_name"),
+            ("$my name = 1", "$my_name"),
+            ("$a = $b = 3", "one thing at a time"),
+            ("$a, $b = [1, 2]", "$list[0]"),
+            ("throw new Error(\"x\")", "throw \"What"),
+            ("try { } except { }", "catch"),
+            ("import math", "always there"),
+            ("use strict", "always there"),
+            ("delete $u.name", ".remove("),
+            ("assert $x == 1", "expect"),
+        ] {
+            let errors = parse(code).errors;
+            assert_eq!(errors.len(), 1, "{code}: {errors:?}");
+            let hint = errors[0].hint.as_deref().unwrap_or("");
+            assert!(
+                hint.to_lowercase().contains(&answer.to_lowercase()),
+                "{code}: {hint}"
+            );
+        }
+    }
+
+    #[test]
+    fn hints_dont_get_in_the_way_of_real_code() {
+        for code in [
+            "delete \"/posts/:id\" { }",
+            "fn assert($x) { $x }\nassert 1",
+            "$use = 1\n$do = 2\nprint $use, $do",
+            "$loop = { from: 1, use: 2, is: 3 }\nprint $loop.is, $loop.from",
+            "if $a == 5 or $b { }",
+            "if $a or \"text\" { }",
+            "$n = $a ?? 5 or 6",
+            "for $i in $n..1 { }",
+            "row { text \"a\" }\ncard padding: 4 { }",
+            "$x = round ($a) + 1",
+            "print $a.b - 5, $a - 5",
+            "print [...$a, 1]",
+        ] {
+            assert_eq!(parse(code).errors, vec![], "{code}");
+        }
     }
 
     #[test]

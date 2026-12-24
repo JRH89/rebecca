@@ -223,6 +223,17 @@ pub fn line(text: &[char], carry: &mut Carry) -> Vec<Style> {
                     d if d == quote && depth == 0 => break,
                     _ => {}
                 }
+                let named = |c: char| c.is_ascii_alphanumeric() || c == '_';
+                if at(i) == '$' && depth == 0 && named(at(i + 1)) && !at(i + 1).is_ascii_digit() {
+                    // "Hi $user.name"
+                    out[i] = Style::Interp;
+                    i += 1;
+                    while named(at(i)) || at(i) == '.' && at(i + 1).is_ascii_alphabetic() {
+                        out[i] = Style::Interp;
+                        i += 1;
+                    }
+                    continue;
+                }
                 if i < text.len() {
                     out[i] = if depth > 0 { Style::Interp } else { Style::Str };
                 }
@@ -297,6 +308,7 @@ pub fn line(text: &[char], carry: &mut Carry) -> Vec<Style> {
                     && (first || word == "match")
                     && !":=.,)(".contains(next_nonspace)
                 || next_nonspace == '{' && first && STATES.iter().any(|(n, _)| *n == word)
+                || word == "is" && !first && next_nonspace != ':'
             {
                 Style::Keyword
             } else if ROUTE_METHODS.contains(&word.as_str()) && next_nonspace == '"' {
@@ -351,6 +363,10 @@ mod tests {
         assert_eq!(s[0], Style::Route);
         assert_eq!(s[4], Style::Str);
         assert_eq!(s[8], Style::Interp);
+        let hi = styles("\"Hi $user.name. $5\"");
+        assert!(hi[4..14].iter().all(|s| *s == Style::Interp));
+        assert_eq!((hi[14], hi[16]), (Style::Str, Style::Str));
+        assert_eq!(styles("if $x is not 5 { }")[6], Style::Keyword);
         assert_eq!(s[17], Style::Var);
         assert_eq!(s[22], Style::Type);
         assert_eq!(*s.last().unwrap(), Style::Comment);

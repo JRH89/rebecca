@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::value::{from_json, json_string, Value};
 
@@ -99,7 +99,7 @@ fn row_set(row: &mut Row, key: &str, value: Data) {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Table {
     next_id: u64,
     rows: BTreeMap<u64, Row>,
@@ -107,14 +107,18 @@ struct Table {
 
 #[derive(Default)]
 struct Inner {
-    tables: BTreeMap<String, Table>,
+    /// Shared with copies of the database until one side changes a table.
+    tables: BTreeMap<String, Arc<Table>>,
     log: Option<File>,
     log_lines: usize,
+    /// Goes up with every change.
+    version: u64,
 }
 
 pub struct Db {
     path: Option<PathBuf>,
     inner: Mutex<Inner>,
+    changed: Condvar,
 }
 
 pub fn now_secs() -> f64 {
@@ -137,6 +141,7 @@ impl Db {
         Db {
             path: None,
             inner: Mutex::new(Inner::default()),
+            changed: Condvar::new(),
         }
     }
 
@@ -166,7 +171,36 @@ impl Db {
         Ok(Db {
             path: Some(path.to_path_buf()),
             inner: Mutex::new(inner),
+            changed: Condvar::new(),
         })
+    }
+
+    /// A copy to look at. Whatever is changed in it is forgotten with it.
+    pub fn copy(&self) -> Db {
+        let inner = self.lock();
+        Db {
+            path: None,
+            inner: Mutex::new(Inner {
+                tables: inner.tables.clone(),
+                version: inner.version,
+                ..Inner::default()
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// A number that goes up with every change.
+    pub fn version(&self) -> u64 {
+        self.lock().version
+    }
+
+    /// Wait for a change since `version`, but not for longer than this. Gives the version now.
+    pub fn wait(&self, version: u64, longest: Duration) -> u64 {
+        self.changed
+            .wait_timeout_while(self.lock(), longest, |inner| inner.version == version)
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .version
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -213,7 +247,7 @@ impl Db {
         unique: &[String],
     ) -> Result<Row, WriteError> {
         let mut inner = self.lock();
-        let t = inner.tables.entry(table.to_string()).or_default();
+        let t = Arc::make_mut(inner.tables.entry(table.to_string()).or_default());
         check_unique(t, &fields, unique, None)?;
         t.next_id += 1;
         let id = t.next_id;
@@ -224,7 +258,7 @@ impl Db {
         row.push(("created_at".into(), now.clone()));
         row.push(("updated_at".into(), now));
         t.rows.insert(id, row.clone());
-        write_log(&mut inner, "put", table, id, Some(&row));
+        self.save(&mut inner, "put", table, id, Some(&row));
         Ok(row)
     }
 
@@ -236,7 +270,7 @@ impl Db {
         unique: &[String],
     ) -> Result<Row, WriteError> {
         let mut inner = self.lock();
-        let t = inner.tables.get_mut(table).ok_or(WriteError::Missing)?;
+        let t = Arc::make_mut(inner.tables.get_mut(table).ok_or(WriteError::Missing)?);
         check_unique(t, &fields, unique, Some(id))?;
         let row = t.rows.get_mut(&id).ok_or(WriteError::Missing)?;
         for (k, v) in fields {
@@ -246,7 +280,7 @@ impl Db {
         }
         row_set(row, "updated_at", Data::Num(now_secs()));
         let row = row.clone();
-        write_log(&mut inner, "put", table, id, Some(&row));
+        self.save(&mut inner, "put", table, id, Some(&row));
         Ok(row)
     }
 
@@ -255,12 +289,19 @@ impl Db {
         let removed = inner
             .tables
             .get_mut(table)
-            .and_then(|t| t.rows.remove(&id))
+            .and_then(|t| Arc::make_mut(t).rows.remove(&id))
             .is_some();
         if removed {
-            write_log(&mut inner, "del", table, id, None);
+            self.save(&mut inner, "del", table, id, None);
         }
         removed
+    }
+
+    /// Write a change down, and tell whoever is waiting for one.
+    fn save(&self, inner: &mut Inner, op: &str, table: &str, id: u64, row: Option<&Row>) {
+        write_log(inner, op, table, id, row);
+        inner.version += 1;
+        self.changed.notify_all();
     }
 
     pub fn tables(&self) -> Vec<(String, usize)> {
@@ -332,7 +373,7 @@ fn apply(inner: &mut Inner, entry: &Value) {
         return;
     };
     let id = id as u64;
-    let t = inner.tables.entry(table.to_string()).or_default();
+    let t = Arc::make_mut(inner.tables.entry(table.to_string()).or_default());
     t.next_id = t.next_id.max(id);
     match &*op {
         "put" => {
@@ -371,6 +412,43 @@ mod tests {
 
     fn s(v: &str) -> Data {
         Data::Str(v.into())
+    }
+
+    #[test]
+    fn a_copy_is_only_for_looking() {
+        let db = Db::memory();
+        let row = |n: f64| vec![("n".to_string(), Data::Num(n))];
+        db.insert("T", row(1.0), &[]).unwrap();
+        let copy = db.copy();
+        copy.insert("T", row(2.0), &[]).unwrap();
+        copy.update("T", 1, row(9.0), &[]).unwrap();
+        db.insert("T", row(3.0), &[]).unwrap();
+        assert_eq!((db.count("T"), copy.count("T")), (2, 2));
+        assert_eq!(
+            row_get(&db.get("T", 1).unwrap(), "n"),
+            Some(&Data::Num(1.0))
+        );
+        assert_eq!(
+            row_get(&db.get("T", 2).unwrap(), "n"),
+            Some(&Data::Num(3.0))
+        );
+        assert_eq!(
+            row_get(&copy.get("T", 1).unwrap(), "n"),
+            Some(&Data::Num(9.0))
+        );
+    }
+
+    #[test]
+    fn waiting_ends_with_a_change() {
+        let db = Arc::new(Db::memory());
+        let now = db.version();
+        assert_eq!(db.wait(now, Duration::from_millis(5)), now);
+        let other = db.clone();
+        let change = std::thread::spawn(move || other.insert("T", vec![], &[]).unwrap());
+        assert_ne!(db.wait(now, Duration::from_secs(10)), now);
+        change.join().unwrap();
+        assert!(!db.delete("T", 5));
+        assert_eq!(db.version(), now + 1);
     }
 
     #[test]

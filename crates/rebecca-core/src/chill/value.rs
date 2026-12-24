@@ -109,6 +109,20 @@ impl Value {
         }
     }
 
+    /// A number, or text that says one, like the "3.50" someone typed into a form.
+    pub fn says_num(&self) -> Option<f64> {
+        match self {
+            Value::Num(n) => Some(*n),
+            Value::Str(s) => {
+                let s = s.trim();
+                let numeric = s.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '.')
+                    && s.ends_with(|c: char| c.is_ascii_digit());
+                s.parse().ok().filter(|n: &f64| numeric && n.is_finite())
+            }
+            _ => None,
+        }
+    }
+
     /// Text shown to people: what `print` and pages display.
     pub fn display(&self) -> String {
         match self {
@@ -126,11 +140,45 @@ impl Value {
     }
 }
 
+/// A number for people. 0.1 + 0.2 is 0.3, without the dust that computers leave behind.
 pub fn format_num(n: f64) -> String {
+    if n.is_finite() && n.fract() != 0.0 {
+        let tidy = format!("{n:.14e}").parse().unwrap_or(n);
+        return exact_num(tidy);
+    }
+    exact_num(n)
+}
+
+/// A number with every digit it has, for saving.
+fn exact_num(n: f64) -> String {
     if n.is_finite() && n.fract() == 0.0 && n.abs() < 1e15 {
         format!("{}", n as i64)
     } else {
         format!("{n}")
+    }
+}
+
+/// What someone typed, as a number if it's one written the usual way: `36` and `3.5`, but not
+/// `007` or a phone number like `+1 555`.
+pub fn typed(text: &str) -> Value {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let whole = digits.split('.').next().unwrap_or("");
+    let plain = !whole.is_empty()
+        && digits.len() <= 16
+        && digits.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && !digits.ends_with('.')
+        && (whole == "0" || !whole.starts_with('0'));
+    match text.parse() {
+        Ok(n) if plain => Value::Num(n),
+        _ => Value::str(text),
+    }
+}
+
+/// Like [`typed`], but only when nothing is lost: `3.50` stays text, because 3.5 isn't what it says.
+pub fn typed_exactly(text: &str) -> Value {
+    match typed(text) {
+        Value::Num(n) if format_num(n) == text => Value::Num(n),
+        _ => Value::str(text),
     }
 }
 
@@ -184,6 +232,10 @@ impl PartialEq for Value {
                 a == b || (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
             }
             (Value::Str(a), Value::Str(b)) => a == b,
+            // An address and a form send text, so 5 is the same as "5", but not "5.0" or "05".
+            (Value::Num(n), Value::Str(s)) | (Value::Str(s), Value::Num(n)) => {
+                **s == format_num(*n)
+            }
             (Value::List(a), Value::List(b)) => *a.borrow() == *b.borrow(),
             (Value::Record(a), Value::Record(b)) => *a.borrow() == *b.borrow(),
             (Value::Func(a), Value::Func(b)) => Rc::ptr_eq(a, b),
@@ -205,7 +257,7 @@ fn write_json(v: &Value, out: &mut String) {
         Value::Null | Value::Func(_) | Value::Builtin(_) | Value::Model(_) => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Num(n) => out.push_str(&if n.is_finite() {
-            format_num(*n)
+            exact_num(*n)
         } else {
             "null".into()
         }),
@@ -399,8 +451,49 @@ mod tests {
     }
 
     #[test]
-    fn equality_is_strict_and_sane() {
-        assert_ne!(Value::str("5"), Value::Num(5.0));
+    fn numbers_are_shown_without_dust_and_saved_in_full() {
+        for (n, shown) in [
+            (0.1 + 0.2, "0.3"),
+            (1.1 * 3.0, "3.3"),
+            (10.0 / 3.0, "3.33333333333333"),
+            (-2.5, "-2.5"),
+            (1e15 + 0.5, "1000000000000000"),
+            (12.0, "12"),
+        ] {
+            assert_eq!(format_num(n), shown);
+        }
+        assert_eq!(to_json(&Value::Num(0.1 + 0.2)), "0.30000000000000004");
+    }
+
+    #[test]
+    fn what_people_type_is_a_number_when_it_looks_like_one() {
+        for (text, n) in [
+            ("36", 36.0),
+            ("-4", -4.0),
+            ("3.50", 3.5),
+            ("0", 0.0),
+            ("0.5", 0.5),
+        ] {
+            assert_eq!(typed(text).as_num(), Some(n), "{text}");
+        }
+        for text in [
+            "", "-", "007", "+1", "1e5", "12 ", "1,200", "1.", ".5", "1.2.3", "inf", "4b",
+        ] {
+            assert_eq!(typed(text).as_num(), None, "{text}");
+        }
+        assert_eq!(typed_exactly("7").as_num(), Some(7.0));
+        assert_eq!(typed_exactly("3.50").as_num(), None);
+        assert_eq!(typed_exactly("12345678901234567890").as_num(), None);
+        assert_eq!(Value::str(" 3.50 ").says_num(), Some(3.5));
+        assert_eq!(Value::str("inf").says_num(), None);
+    }
+
+    #[test]
+    fn equality_is_sane() {
+        assert_eq!(Value::str("5"), Value::Num(5.0));
+        assert_ne!(Value::str("05"), Value::Num(5.0));
+        assert_ne!(Value::str(""), Value::Num(0.0));
+        assert_ne!(Value::Num(1.0), Value::Bool(true));
         assert_ne!(Value::str("0"), Value::Bool(false));
         assert!(!Value::str("").truthy());
         assert!(Value::str("0").truthy());

@@ -23,6 +23,13 @@ const MAX_HEADER: usize = 16 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_CONNECTIONS: usize = 128;
 const SESSION_DAYS: f64 = 30.0;
+/// Pages waiting for something to change. They hold a connection each, but no thread.
+const MAX_WAITING: usize = 400;
+/// How long a page waits before it's told what things look like anyway, so times stay right.
+const LONGEST_WAIT: Duration = Duration::from_secs(20);
+/// Marks requests from `live.js`: the version of the page it has, or `send` for a form.
+const LIVE_HEADER: &str = "X-Rebecca-Live";
+const LIVE_SCRIPT: &str = include_str!("live.js");
 /// Room for deeply nested function calls. It's only reserved, not used, until it's needed.
 pub const STACK: usize = 256 * 1024 * 1024;
 
@@ -183,7 +190,25 @@ struct Session {
     seen: Instant,
 }
 
+/// A page with `live` blocks that wants to know when something changes.
+struct Waiting {
+    stream: TcpStream,
+    request: Request,
+    since: Instant,
+}
+
+impl Waiting {
+    /// Whether the page was closed while it waited.
+    fn has_left(&self) -> bool {
+        match self.stream.peek(&mut [0]) {
+            Ok(n) => n == 0,
+            Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+        }
+    }
+}
+
 pub struct App {
+    waiting: Mutex<Vec<Waiting>>,
     /// The app folder, or a single `.rebecca` file.
     root: PathBuf,
     dir: PathBuf,
@@ -213,6 +238,11 @@ impl Request {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
+    /// Whether a page with `live` blocks is asking what's new. That only looks: nothing is saved,
+    /// printed or marked as seen, however often it happens.
+    fn is_refresh(&self) -> bool {
+        self.method == "GET" && self.header(LIVE_HEADER).is_some()
+    }
     fn cookie(&self, name: &str) -> Option<String> {
         self.header("cookie")?
             .split(';')
@@ -227,7 +257,7 @@ pub struct HttpResponse {
     pub content_type: &'static str,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
-    /// Allows the live reload script on this one page, while developing.
+    /// Allows Rebecca's own scripts on this one page: `live` blocks, and reloading in development.
     nonce: Option<String>,
 }
 
@@ -425,6 +455,7 @@ impl App {
         };
         let db = open_db(&dir.join("db").join(db_name))?;
         Ok(App {
+            waiting: Mutex::new(Vec::new()),
             root: root.to_path_buf(),
             dir,
             files: RwLock::new(Arc::new(sources)),
@@ -705,8 +736,7 @@ impl App {
 
     /// Something that changes whenever the app's files do, or the server restarts.
     fn stamp(&self) -> String {
-        static STARTED: OnceLock<String> = OnceLock::new();
-        let mut all = STARTED.get_or_init(token).clone();
+        let mut all = started().to_string();
         let files = self.files();
         let imported = files.iter().filter(|f| f.imported).map(|f| f.path.clone());
         for p in app_files(&self.root).into_iter().chain(imported) {
@@ -731,15 +761,94 @@ impl App {
         }
     }
 
-    /// While developing, pages reload themselves when a file is saved. This is the only script
-    /// Rebecca ever sends, and it's never sent when the app is live.
+    /// Which version of the data a page shows.
+    fn live_version(&self) -> String {
+        format!("{}-{}", &started()[..8], self.db.version())
+    }
+
+    /// Keep a page's question until there's an answer. Gives it back if there is one already.
+    fn wait_for_change(&self, stream: TcpStream, request: Request) -> Option<(TcpStream, Request)> {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        // Asked while holding the lock, so a change can't slip in between.
+        let current = request.method == "GET"
+            && request.header(LIVE_HEADER) == Some(self.live_version().as_str());
+        if !current || waiting.len() >= MAX_WAITING || stream.set_nonblocking(true).is_err() {
+            return Some((stream, request));
+        }
+        waiting.push(Waiting {
+            stream,
+            request,
+            since: Instant::now(),
+        });
+        None
+    }
+
+    /// Answer the pages with `live` blocks whenever something changes.
+    fn run_live(&self) {
+        let mut seen = self.db.version();
+        loop {
+            let changed = self.db.wait(seen, Duration::from_secs(1)) != seen;
+            if changed {
+                // Several changes in a row are one update.
+                std::thread::sleep(Duration::from_millis(40));
+                seen = self.db.version();
+            }
+            let mut ready = {
+                let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+                let all = std::mem::take(&mut *waiting);
+                let (ready, rest) = all
+                    .into_iter()
+                    .filter(|w| !w.has_left())
+                    .partition(|w| changed || w.since.elapsed() > LONGEST_WAIT);
+                *waiting = rest;
+                ready
+            };
+            self.answer_waiting(&mut ready);
+        }
+    }
+
+    fn answer_waiting(&self, ready: &mut [Waiting]) {
+        let share = ready.len().div_ceil(8).max(1);
+        std::thread::scope(|threads| {
+            for some in ready.chunks_mut(share) {
+                let answer = move || {
+                    for w in some {
+                        let resp = self.handle_safely(&w.request);
+                        // Someone with a slow connection shouldn't hold up the others.
+                        let limit = Some(Duration::from_secs(2));
+                        let _ = w.stream.set_nonblocking(false);
+                        let _ = w.stream.set_write_timeout(limit);
+                        write_response(&mut w.stream, &resp, false);
+                        let _ = w.stream.shutdown(std::net::Shutdown::Both);
+                    }
+                };
+                // If the machine is out of threads, the page asks again by itself.
+                let _ = std::thread::Builder::new()
+                    .stack_size(STACK)
+                    .spawn_scoped(threads, answer);
+            }
+        });
+    }
+
+    /// Answer a request, even if Rebecca itself crashes on it.
+    fn handle_safely(&self, req: &Request) -> HttpResponse {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.handle(req))).unwrap_or_else(
+            |_| {
+                let sorry = "<p>The server hit an internal error.</p>";
+                HttpResponse::html(500, error_document("Something went wrong", sorry))
+            },
+        )
+    }
+
+    /// While developing, pages reload themselves when a file is saved. This is never sent when
+    /// the app is live.
     fn add_live_reload(&self, req: &Request, resp: &mut HttpResponse) {
         let page = resp.content_type.starts_with("text/html") && req.method == "GET";
         // Tests and other direct callers don't come through a socket, and have nothing to reload.
         if !self.dev || !page || resp.body.is_empty() {
             return;
         }
-        let nonce = token();
+        let nonce = resp.nonce.clone().unwrap_or_else(token);
         let script = format!(
             "<script nonce=\"{nonce}\">(async()=>{{const v=\"{}\";for(;;){{if(document.hidden)await new Promise(r=>document.addEventListener(\"visibilitychange\",r,{{once:true}}));try{{const t=await(await fetch(\"{LIVE}?v=\"+v)).text();if(t!==v)return location.reload()}}catch{{await new Promise(r=>setTimeout(r,700))}}}}}})()</script>",
             self.stamp()
@@ -783,6 +892,19 @@ impl App {
         }
         let (tok, session, is_new) = self.session(req);
         let mut resp = self.dispatch(req, &tok, &session);
+        if req.header(LIVE_HEADER) == Some("send") && resp.status == 303 {
+            // The script decides whether to go there or to update the page it's on.
+            let mut go = HttpResponse::new(200, "text/plain; charset=utf-8", "");
+            for (k, v) in resp.headers {
+                let k = if k == "Location" {
+                    "X-Rebecca-Go".into()
+                } else {
+                    k
+                };
+                go.headers.push((k, v));
+            }
+            resp = go;
+        }
         let secure = req.header("x-forwarded-proto") == Some("https")
             || std::env::var("REBECCA_SECURE").is_ok();
         if is_new {
@@ -841,13 +963,7 @@ impl App {
         } else if is_mutation && is_json {
             let pairs = super::value::from_json(&String::from_utf8_lossy(&req.body))
                 .and_then(|v| match v {
-                    Value::Record(r) => Some(
-                        r.borrow()
-                            .fields
-                            .iter()
-                            .map(|(k, v)| (k.clone(), v.display()))
-                            .collect(),
-                    ),
+                    Value::Record(r) => Some(super::interp::as_form(&r.borrow())),
                     _ => None,
                 })
                 .unwrap_or_default();
@@ -877,14 +993,15 @@ impl App {
         }
         let mut log = Vec::new();
         let result = self.run(req, form, files, tok, session, &mut log);
-        if !log.is_empty() {
+        let quiet = self.quiet || req.is_refresh();
+        if !log.is_empty() && !req.is_refresh() {
             eprint!("{}", String::from_utf8_lossy(&log));
         }
         match result {
             Ok(r) => r,
             Err((e, files)) => {
                 let error = format_runtime(&e, &files);
-                if !self.quiet {
+                if !quiet {
                     eprintln!("{error}");
                 }
                 *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
@@ -930,14 +1047,19 @@ impl App {
         session: &Session,
         log: &mut Vec<u8>,
     ) -> Result<HttpResponse, (RuntimeError, Arc<Vec<Source>>)> {
+        let version = self.live_version();
         let (mut it, files_src) = match self.interp(log) {
             Ok(x) => x,
             Err(e) => return Err((e, self.files())),
         };
+        if req.is_refresh() {
+            it.db = Arc::new(self.db.copy());
+        }
         let user = session.user.and_then(|id| self.db.get("User", id));
         let flash_in = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            sessions.get_mut(tok).and_then(|s| s.flash.take())
+            let session = sessions.get_mut(tok).filter(|_| !req.is_refresh());
+            session.and_then(|s| s.flash.take())
         };
         // Support Rails-style `_method` hidden field on POST forms (`put`, `patch`, `delete`)
         let method = if req.method == "HEAD" {
@@ -1011,10 +1133,10 @@ impl App {
             }
             None => it.web.as_mut().unwrap().response = Some(Response::NotFound),
         }
-        Ok(self.finish(it, tok))
+        Ok(self.finish(it, tok, &version))
     }
 
-    fn finish(&self, mut it: Interp, tok: &str) -> HttpResponse {
+    fn finish(&self, mut it: Interp, tok: &str, version: &str) -> HttpResponse {
         let mut web = it.web.take().unwrap();
         if let Some(login) = web.login {
             self.save_login(tok, login);
@@ -1075,7 +1197,17 @@ impl App {
                 footer: it.config.footer.as_deref(),
                 body: &nodes,
             });
-            HttpResponse::html(status, html)
+            let mut resp = HttpResponse::html(status, html);
+            if super::ui::has_live(&nodes) {
+                let nonce = token();
+                let script = format!(
+                    "<script nonce=\"{nonce}\" data-version=\"{version}\">{LIVE_SCRIPT}</script>"
+                );
+                resp.body.extend_from_slice(script.as_bytes());
+                resp.headers.push((LIVE_HEADER.into(), version.into()));
+                resp.nonce = Some(nonce);
+            }
+            resp
         };
         match web.response.clone() {
             Some(Response::Redirect(to)) => HttpResponse::redirect(&to),
@@ -1571,10 +1703,11 @@ pub fn serve(app: Arc<App>, addr: &str) -> std::io::Result<()> {
 }
 
 pub fn serve_listener(app: Arc<App>, listener: TcpListener) -> std::io::Result<()> {
-    let jobs = app.clone();
+    let (jobs, live) = (app.clone(), app.clone());
     std::thread::Builder::new()
         .stack_size(STACK)
         .spawn(move || jobs.run_jobs())?;
+    std::thread::spawn(move || live.run_live());
     let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
@@ -1588,26 +1721,13 @@ pub fn serve_listener(app: Arc<App>, listener: TcpListener) -> std::io::Result<(
         let serve = move || {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-            if let Some(req) = read_request(&mut stream) {
+            let request = read_request(&mut stream);
+            if let Some((mut stream, req)) = request.and_then(|r| app.wait_for_change(stream, r)) {
                 let started = Instant::now();
-                let mut resp =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.handle(&req)))
-                        .unwrap_or_else(|_| {
-                            HttpResponse::html(
-                                500,
-                                error_document(
-                                    "Something went wrong",
-                                    "<p>The server hit an internal error.</p>",
-                                ),
-                            )
-                        });
+                let mut resp = app.handle_safely(&req);
                 app.add_live_reload(&req, &mut resp);
                 write_response(&mut stream, &resp, req.method == "HEAD");
-                if req.path == LIVE {
-                    active.fetch_sub(1, Ordering::SeqCst);
-                    return;
-                }
-                if app.quiet {
+                if app.quiet || req.path == LIVE || req.is_refresh() {
                     active.fetch_sub(1, Ordering::SeqCst);
                     return;
                 }
@@ -1635,6 +1755,12 @@ pub fn serve_listener(app: Arc<App>, listener: TcpListener) -> std::io::Result<(
         }
     }
     Ok(())
+}
+
+/// Something different every time the server starts.
+fn started() -> &'static str {
+    static STARTED: OnceLock<String> = OnceLock::new();
+    STARTED.get_or_init(token)
 }
 
 /// `90` seconds as `2 minutes`.
@@ -1861,6 +1987,56 @@ mod tests {
         assert!(cake.contains("name=\"description\" content=\"A &quot;big&quot; one\""));
         assert!(cake.contains("og:image\" content=\"https://shop.test/public/c.jpg\""));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn numbers_from_forms_and_addresses_can_be_added_up() {
+        let (app, root) = app(r#"#define CHILL
+model Cake { name: text required
+ code: text
+ price: number }
+get "/" { form "/buy" {
+  field "qty", type: "number"
+  row { field "tip", type: "number" }
+  field "zip"
+} }
+post "/buy" { "{$form.qty + 1}, {$form.tip * 2}, {type($form.zip)}, {$form.keys.join(" ")}" }
+get "/page/:n" { "next {$n + 1}, {$query.from + 1}, {type($params.n)}" }
+get "/code/:code" { text Cake.find_by("code", $code)?.name ?? "none" }
+get "/cheap" { text Cake.where({ price: $query.price }).map(.name).join(" ") }
+unless Cake.count {
+  Cake.create name: "Lemon", code: "42", price: 3
+  Cake.create name: "Plum", code: "007", price: 4
+}"#);
+        use super::super::testing::Browser as _;
+        let mut b = TestBrowser::new(Arc::new(app));
+        let mut get = |path: &str| b.request("GET", path, vec![]).body;
+        assert!(get("/").contains("name=\"_numbers\" value=\"qty|tip\""));
+        let page = get("/page/4?from=9");
+        assert!(page.contains("next 5, 10, number"), "{page}");
+        assert!(get("/code/42").contains("Lemon"));
+        assert!(get("/code/007").contains("Plum"));
+        assert!(get("/code/7").contains("none"));
+        assert!(get("/cheap?price=4").contains("Plum"));
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let sent = vec![
+            pair("_numbers", "qty|tip"),
+            pair("qty", "3"),
+            pair("tip", "2.50"),
+            pair("zip", "12345"),
+        ];
+        let page = b.request("POST", "/buy", sent).body;
+        assert!(page.contains("4, 5, text, qty tip zip"), "{page}");
+        let json = b.app.handle(&Request {
+            method: "POST".into(),
+            path: "/buy".into(),
+            query: vec![],
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: br#"{"qty":3,"tip":2.5,"zip":"12345"}"#.to_vec(),
+        });
+        let page = String::from_utf8(json.body).unwrap();
+        assert!(page.contains("4, 5, text, qty tip zip"), "{page}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2151,7 +2327,7 @@ post "/upload" {
         let del = a.req("POST", "/items/1", &format!("_csrf={csrf}&_method=delete"));
         assert_eq!(del.status, 200);
         let del_body = String::from_utf8(del.body).unwrap();
-        assert!(del_body.contains("\"deleted\":\"1\""), "{del_body}");
+        assert!(del_body.contains("\"deleted\":1"), "{del_body}");
 
         // 5. Multipart file upload + save_upload
         let boundary = "----RebeccaTestBoundary";
@@ -2315,6 +2491,103 @@ resource Tag
         // A page that already knows an older version is told right away.
         let poll = over_the_wire(App::open(&dir, true).unwrap(), &format!("{LIVE}?v=old"));
         assert!(poll.starts_with("HTTP/1.1 200"), "{poll}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn live_blocks_update_when_something_changes() {
+        let (app, dir) = app("#define CHILL
+model Note { text: text }
+get \"/\" { page \"Notes\" { live { text \"{Note.count} notes\" } } }
+get \"/plain\" { page \"Plain\" { text \"{Note.count} notes\" } }
+get \"/greedy\" {
+  Note.create text: \"seen\"
+  print \"looked\"
+  page \"Greedy\" { live { text \"{Note.count} notes\" } }
+}
+post \"/add\" { Note.create $form; redirect \"/\", \"Added.\" }");
+        let app = Arc::new(app);
+        let (listener, port) = bind_available("127.0.0.1", 0, false).unwrap();
+        let server = app.clone();
+        std::thread::spawn(move || serve_listener(server, listener));
+        let ask = |path: &str, more: &str| {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(stream, "GET {path} HTTP/1.1\r\nHost: x\r\n{more}\r\n").unwrap();
+            stream
+        };
+        let read = |mut stream: TcpStream| {
+            let mut out = String::new();
+            stream.read_to_string(&mut out).unwrap();
+            out
+        };
+        let version = |page: &str| {
+            let (_, rest) = page.split_once("X-Rebecca-Live: ").expect("a live page");
+            rest.lines().next().unwrap().to_string()
+        };
+
+        let page = read(ask("/", ""));
+        assert!(
+            page.contains("0 notes")
+                && page.contains(&format!("data-version=\"{}\"", version(&page)))
+        );
+        assert!(!read(ask("/plain", "")).contains("X-Rebecca-Live"));
+
+        // It waits until something is saved.
+        let have = |page: &str| format!("X-Rebecca-Live: {}\r\n", version(page));
+        let waiting = ask("/", &have(&page));
+        while app.waiting.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.db.insert("Note", vec![], &[]).unwrap();
+        let fresh = read(waiting);
+        assert!(fresh.contains("1 notes"), "{fresh}");
+        assert_ne!(version(&fresh), version(&page));
+        // An old version gets its answer right away.
+        assert!(read(ask("/", &have(&page))).contains("1 notes"));
+
+        // Looking again saves nothing, whatever the page does when it's opened.
+        let greedy = read(ask("/greedy", ""));
+        assert_eq!(app.db.count("Note"), 2);
+        assert!(read(ask("/greedy", "X-Rebecca-Live: old\r\n")).contains("3 notes"));
+        assert_eq!(app.db.count("Note"), 2);
+        drop(greedy);
+
+        // Someone who closes the page gives up their place.
+        let page = read(ask("/", ""));
+        drop(ask("/", &have(&page)));
+        let started = Instant::now();
+        while !app.waiting.lock().unwrap().is_empty() || started.elapsed().as_millis() < 100 {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn forms_on_live_pages_hear_where_to_go() {
+        let (app, dir) = app("#define CHILL
+get \"/\" { page \"Home\" { live { \"Hi\" } } }
+post \"/add\" { redirect \"/\", \"Added.\" }");
+        let b = TestBrowser::new(Arc::new(app));
+        let csrf = b.app.sessions.lock().unwrap()[&b.session].csrf.clone();
+        let req = |method: &str, path: &str, live: &str| Request {
+            method: method.into(),
+            path: path.into(),
+            query: vec![],
+            headers: vec![
+                ("cookie".into(), format!("rb_session={}", b.session)),
+                (LIVE_HEADER.into(), live.into()),
+            ],
+            body: format!("_csrf={csrf}").into_bytes(),
+        };
+        let sent = b.app.handle(&req("POST", "/add", "send"));
+        assert_eq!(sent.status, 200);
+        assert!(sent.headers.contains(&("X-Rebecca-Go".into(), "/".into())));
+        // A look at what's new leaves the message for the page itself.
+        let text = |r: HttpResponse| String::from_utf8(r.body).unwrap();
+        assert!(!text(b.app.handle(&req("GET", "/", "old"))).contains("Added."));
+        assert!(text(b.once("GET", "/", &[])).contains("Added."));
+        assert!(!text(b.once("GET", "/", &[])).contains("Added."));
         std::fs::remove_dir_all(dir).ok();
     }
 

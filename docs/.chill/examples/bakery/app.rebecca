@@ -119,22 +119,24 @@ get "/orders" {
         form Bake, to: "/bakes"
       }
     }
-    if Order.count {
-      card {
-        chart Order, count: .bake?.name ?? "Surprise me", type: "bars", title: "What people want"
+    live {
+      if Order.count {
+        card {
+          chart Order, count: .bake?.name ?? "Surprise me", type: "bars", title: "What people want"
+        }
       }
-    }
-    columns 3 {
-      for $status in ["new", "baking", "ready"] {
-        stack {
-          subheading capitalize($status)
-          for $o in Order.where({ status: $status }) {
-            card.ticket {
-              strong "{$o.boxes} × {$o.bake?.name ?? "surprise"}"
-              small "{$o.name}, {ago($o.created_at)}"
-              if $o.note { muted "“{$o.note}”" }
-              if $status != "ready" {
-                button.small "Next", post: "/orders/{$o.id}/next", tone: "soft"
+      columns 3 {
+        for $status in ["new", "baking", "ready"] {
+          stack {
+            subheading capitalize($status)
+            for $o in Order.where({ status: $status }) {
+              card.ticket {
+                strong "{$o.boxes} × {$o.bake?.name ?? "surprise"}"
+                small "{$o.name}, {ago($o.created_at)}"
+                if $o.note { muted "“{$o.note}”" }
+                if $status != "ready" {
+                  button.small "Next", post: "/orders/{$o.id}/next", tone: "soft"
+                }
               }
             }
           }

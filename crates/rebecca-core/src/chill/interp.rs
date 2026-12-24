@@ -13,7 +13,9 @@ use super::db::{now_secs, row_get, Data, Db, Row, WriteError};
 use super::looks::Looks;
 use super::testing::{ends_with_text, Browser};
 use super::ui::Node;
-use super::value::{format_num, from_json, to_json, Closure, Env, Record, Value};
+use super::value::{
+    format_num, from_json, to_json, typed, typed_exactly, Closure, Env, Record, Value,
+};
 use crate::span::Span;
 
 const MAX_STEPS: u64 = 50_000_000;
@@ -215,6 +217,7 @@ pub const UI_BUILTINS: &[&str] = &[
     "stack",
     "center",
     "narrow",
+    "live",
     "box",
     "list",
     "item",
@@ -298,6 +301,20 @@ pub const OPTIONS: &[(&str, &[(&str, usize)])] = &[
     ("form", &[("to", 1), ("record", 2), ("method", 3)]),
 ];
 
+/// The hidden part of a form that says which of its fields are for numbers.
+pub(super) const NUMBERS: &str = "_numbers";
+
+/// A record the way a form sends it: all text, with a note of what the numbers were.
+pub(super) fn as_form(record: &Record) -> Vec<(String, String)> {
+    let numbers = record.fields.iter().filter(|(_, v)| v.as_num().is_some());
+    let names: Vec<&str> = numbers.map(|(k, _)| k.as_str()).collect();
+    let fields = record.fields.iter();
+    fields
+        .map(|(k, v)| (k.clone(), v.display()))
+        .chain([(NUMBERS.to_string(), names.join("|"))])
+        .collect()
+}
+
 /// What other languages call things, for people whose fingers type `println`.
 const OTHER_NAMES: &[(&str, &str)] = &[
     ("println", "print"),
@@ -311,6 +328,43 @@ const OTHER_NAMES: &[(&str, &str)] = &[
     ("sleep", "wait"),
     ("length", "len"),
     ("size", "len"),
+    ("print_r", "print"),
+    ("var_dump", "debug"),
+    ("dd", "debug"),
+    ("inspect", "debug"),
+    ("add", "push"),
+    ("concat", "join"),
+    ("implode", "join"),
+    ("explode", "split"),
+    ("ltrim", "trim"),
+    ("rtrim", "trim"),
+    ("trimEnd", "trim"),
+    ("trimStart", "trim"),
+    ("ucfirst", "capitalize"),
+    ("ucwords", "title_case"),
+    ("titleize", "title_case"),
+    ("count_of", "count"),
+    ("strlen", "len"),
+    ("has_key", "has"),
+    ("hasOwnProperty", "has"),
+    ("unshift", "insert"),
+    ("prepend", "insert"),
+    ("splice", "remove"),
+    ("mean", "avg"),
+    ("average", "avg"),
+    ("total", "sum"),
+    ("maximum", "max"),
+    ("minimum", "min"),
+    ("randint", "random"),
+    ("randrange", "random"),
+    ("ceiling", "ceil"),
+    ("absolute", "abs"),
+    ("square_root", "sqrt"),
+    ("power", "pow"),
+    ("today", "date"),
+    ("strftime", "date"),
+    ("time", "now"),
+    ("timestamp", "now"),
     ("append", "push"),
     ("toUpperCase", "upper"),
     ("upcase", "upper"),
@@ -719,18 +773,34 @@ impl<'o> Interp<'o> {
         self.file = file;
         self.env = Rc::new(Env::default());
         for (k, v) in path_params {
-            self.set_var(k, Value::str(v));
+            self.set_var(k, typed_exactly(v));
         }
         if let Some(web) = &self.web {
             // When a name is sent twice, the last one counts. Checkboxes rely on it.
-            let pairs = |list: &[(String, String)]| {
+            let pairs = |list: &[(String, String)], value: &dyn Fn(&str, &str) -> Value| {
                 let mut r = Record::default();
-                for (k, v) in list {
-                    r.set(k, Value::str(v));
+                for (k, v) in list.iter().filter(|(k, _)| k != NUMBERS) {
+                    r.set(k, value(k, v));
                 }
                 Value::Record(Rc::new(RefCell::new(r)))
             };
-            let (form, query, params) = (pairs(&web.form), pairs(&web.query), pairs(&web.params));
+            // Forms say which of their fields are for numbers.
+            let numbers: Vec<&str> = web
+                .form
+                .iter()
+                .filter(|(k, _)| k == NUMBERS)
+                .flat_map(|(_, v)| v.split('|'))
+                .collect();
+            let form = pairs(&web.form, &|k, v| {
+                if numbers.contains(&k) {
+                    typed(v)
+                } else {
+                    Value::str(v)
+                }
+            });
+            let query = pairs(&web.query, &|_, v| typed_exactly(v));
+            let everything = [web.params.as_slice(), path_params].concat();
+            let params = pairs(&everything, &|_, v| typed_exactly(v));
             let files = Value::record(
                 web.files
                     .iter()
@@ -897,6 +967,9 @@ impl<'o> Interp<'o> {
                 let mut v = self.eval(value)?;
                 if *op != AssignOp::Set {
                     let cur = self.eval(target)?;
+                    if *op == AssignOp::Add {
+                        self.check_plus(target, &cur, value, &v, *span)?;
+                    }
                     let bop = match op {
                         AssignOp::Sub => BinOp::Sub,
                         AssignOp::Mul => BinOp::Mul,
@@ -1325,7 +1398,19 @@ impl<'o> Interp<'o> {
                 for p in pieces {
                     match p {
                         StrPiece::Lit(l) => s.push_str(l),
-                        StrPiece::Expr(e) => s.push_str(&self.eval(e)?.display()),
+                        StrPiece::Expr(e) => match self.eval(e) {
+                            Ok(v) => s.push_str(&v.display()),
+                            Err(Unwind::Error(mut problem)) => {
+                                // "$HOME" may be meant to stay as it is.
+                                if let (Expr::Var(n, _), Some(hint)) = (e, &mut problem.hint) {
+                                    if self.get_var(n).is_none() && hint.starts_with("Set it") {
+                                        hint.push_str(" For a plain dollar sign, write `\\$`.");
+                                    }
+                                }
+                                return Err(Unwind::Error(problem));
+                            }
+                            other => return other,
+                        },
                     }
                 }
                 Value::str(s)
@@ -1457,6 +1542,9 @@ impl<'o> Interp<'o> {
                     _ => {}
                 }
                 let r = self.eval(right)?;
+                if *op == BinOp::Add {
+                    self.check_plus(left, &l, right, &r, *span)?;
+                }
                 self.binary(*op, l, r, *span)?
             }
             Expr::Ternary {
@@ -1527,6 +1615,31 @@ impl<'o> Interp<'o> {
         if is_builtin(n) {
             return Ok(Value::Builtin(Rc::from(n)));
         }
+        let word = match n {
+            "nil" | "None" | "undefined" | "NULL" | "Null" | "none" | "nothing" | "void" => {
+                Some("Rebecca calls it `null`.")
+            }
+            "True" | "TRUE" | "yes" => Some("Rebecca calls it `true`."),
+            "False" | "FALSE" | "no" => Some("Rebecca calls it `false`."),
+            "Math" | "math" => Some("Leave out the `Math.` part, like `floor(2.5)`."),
+            "console" | "System" | "Console" => Some("Rebecca calls it `print`."),
+            "JSON" => Some("Rebecca calls them `json(...)` and `parse_json(...)`."),
+            "Date" | "DateTime" | "datetime" => Some("Try `date()` for today, or `now()`."),
+            "array" | "Array" | "list_of" => {
+                Some("A list goes in square brackets, like `[1, 2, 3]`.")
+            }
+            "dict" | "Object" | "Map" | "Hash" => Some("Write a record, like `{ name: \"Ada\" }`."),
+            "exit" | "quit" | "die" => {
+                Some("Use `return` to stop here, or `throw \"why\"` to stop with a message.")
+            }
+            "self" | "this" => Some("Pass it to the function, like `fn greet($person) { ... }`."),
+            "elif" | "elsif" | "elseif" => Some("Write `else if`."),
+            "end" => Some("Blocks end with `}`."),
+            _ => None,
+        };
+        if let Some(hint) = word {
+            return Err(self.err(span, format!("`{n}` isn't defined."), Some(hint.into())));
+        }
         if let Some((_, here)) = OTHER_NAMES.iter().find(|(there, _)| *there == n) {
             return Err(self.err(
                 span,
@@ -1555,8 +1668,78 @@ impl<'o> Interp<'o> {
         Err(self.err(span, format!("`{n}` isn't defined."), Some(hint)))
     }
 
+    /// `$form.age + 1` with "36" in it could mean 37 or "361". Better to ask than to guess.
+    fn check_plus(&self, left: &Expr, l: &Value, right: &Expr, r: &Value, span: Span) -> R<()> {
+        let mixed = matches!(
+            (l, r),
+            (Value::Str(_), Value::Num(_)) | (Value::Num(_), Value::Str(_))
+        );
+        // Text that's written right here, like `"0" + $hour`, can only mean joining.
+        let text = |e: &Expr| matches!(e, Expr::Str(..));
+        if !mixed || text(left) || text(right) || l.says_num().is_none() || r.says_num().is_none() {
+            return Ok(());
+        }
+        let (name, e) = if matches!(l, Value::Str(_)) {
+            (l, left)
+        } else {
+            (r, right)
+        };
+        let what = match e {
+            Expr::Var(n, _) => format!("${n}"),
+            Expr::Member { object, name, .. } => match &**object {
+                Expr::Var(n, _) => format!("${n}.{name}"),
+                _ => "...".into(),
+            },
+            _ => "...".into(),
+        };
+        Err(self.err(
+            span,
+            format!("Should `+` add these up or join them? One of them is the text {name}."),
+            Some(format!(
+                "`num({what})` makes it a number to add. To join them as text, use `\"{{$a}}{{$b}}\"`."
+            )),
+        ))
+    }
+
     fn binary(&self, op: BinOp, l: Value, r: Value, span: Span) -> R<Value> {
         use Value::*;
+        // Text that says a number works like one, wherever there's only one thing it can mean.
+        let (l, r) = match (op, &l, &r) {
+            (BinOp::Mul, Str(_), Num(_)) if l.says_num().is_none() => (l, r),
+            (
+                BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Rem
+                | BinOp::Pow
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge,
+                Str(_),
+                Num(_),
+            )
+            | (
+                BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Rem
+                | BinOp::Pow
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge,
+                Num(_),
+                Str(_),
+            )
+            | (BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Pow, Str(_), Str(_)) => {
+                match (l.says_num(), r.says_num()) {
+                    (Some(a), Some(b)) => (Num(a), Num(b)),
+                    _ => (l, r),
+                }
+            }
+            _ => (l, r),
+        };
         Ok(match (op, &l, &r) {
             (BinOp::Eq, _, _) => Bool(l == r),
             (BinOp::Ne, _, _) => Bool(l != r),
@@ -1605,6 +1788,7 @@ impl<'o> Interp<'o> {
             }
             (BinOp::Div, Num(a), Num(b)) => Num(a / b),
             (BinOp::Rem, Num(a), Num(b)) => Num(a % b),
+            (BinOp::Pow, Num(a), Num(b)) => Num(a.powf(*b)),
             (BinOp::Lt, Num(a), Num(b)) => Bool(a < b),
             (BinOp::Le, Num(a), Num(b)) => Bool(a <= b),
             (BinOp::Gt, Num(a), Num(b)) => Bool(a > b),
@@ -1620,6 +1804,7 @@ impl<'o> Interp<'o> {
                     BinOp::Mul => "*",
                     BinOp::Div => "/",
                     BinOp::Rem => "%",
+                    BinOp::Pow => "**",
                     _ => "compare",
                 };
                 let hint = if matches!((&l, &r), (Str(_), Num(_)) | (Num(_), Str(_))) {
@@ -1735,10 +1920,14 @@ impl<'o> Interp<'o> {
     }
 
     fn no_method(&self, obj: &Value, name: &str, span: Span) -> Unwind {
-        let hint = OTHER_NAMES
-            .iter()
-            .find(|(there, _)| *there == name)
-            .map(|(_, here)| format!("Rebecca calls it `.{here}()`."))
+        let hint = matches!(name, "charAt" | "char_at" | "at")
+            .then(|| "Write `$text[0]` for the first one.".to_string())
+            .or_else(|| {
+                OTHER_NAMES
+                    .iter()
+                    .find(|(there, _)| *there == name)
+                    .map(|(_, here)| format!("Rebecca calls it `.{here}()`."))
+            })
             .or_else(|| {
                 closest(name, BUILTINS.iter().copied()).map(|c| format!("Did you mean `.{c}()`?"))
             });
@@ -1758,6 +1947,31 @@ impl<'o> Interp<'o> {
                     .filter(|_| i >= 0.0)
                     .cloned()
                     .unwrap_or(Value::Null)
+            }
+            // `$list[0..2]`
+            (Value::List(l), Value::List(which)) => {
+                let l = l.borrow();
+                let which = which.borrow();
+                Value::list(
+                    which
+                        .iter()
+                        .filter_map(Value::as_num)
+                        .filter(|n| *n >= 0.0)
+                        .filter_map(|n| l.get(n as usize).cloned())
+                        .collect(),
+                )
+            }
+            (Value::Str(s), Value::List(which)) => {
+                let letters: Vec<char> = s.chars().collect();
+                let which = which.borrow();
+                Value::str(
+                    which
+                        .iter()
+                        .filter_map(Value::as_num)
+                        .filter(|n| *n >= 0.0)
+                        .filter_map(|n| letters.get(n as usize))
+                        .collect::<String>(),
+                )
             }
             (Value::Str(s), Value::Num(n)) => s
                 .chars()
@@ -1865,6 +2079,10 @@ impl<'o> Interp<'o> {
                         return Ok(v);
                     }
                 }
+            }
+            // `.length` works, so `.length()` does too.
+            if matches!(name.as_str(), "length" | "size") && vals.is_empty() {
+                return self.builtin("len", vec![obj], block, span);
             }
             if BUILTINS.contains(&name.as_str()) {
                 self.no_names(name, &named)?;
@@ -2388,6 +2606,25 @@ impl<'o> Interp<'o> {
         Ok(n as u64)
     }
 
+    /// A value the way this field keeps it, so "5" finds the number 5 and 42 finds the text "42".
+    fn as_stored(&self, model: &str, field: &str, v: &Value) -> Data {
+        let v = match v {
+            Value::Record(r) => r.borrow().get("id").cloned().unwrap_or(Value::Null),
+            other => other.clone(),
+        };
+        let ty = self
+            .models
+            .get(model)
+            .and_then(|m| m.fields.iter().find(|f| f.name == field))
+            .map_or("number", |f| f.ty.as_str());
+        let number = ty == "number" || self.models.contains_key(ty);
+        match (&v, v.says_num()) {
+            (Value::Str(_), Some(n)) if number => Data::Num(n),
+            (Value::Num(_), _) if !number => Data::Str(v.display()),
+            _ => Data::from_value(&v),
+        }
+    }
+
     pub(super) fn model_method(
         &mut self,
         model: &str,
@@ -2449,9 +2686,11 @@ impl<'o> Interp<'o> {
             }
             "find_by" => {
                 self.check_field(model, &arg(0).display(), span)?;
-                let rows = self
-                    .db
-                    .find_by(model, &arg(0).display(), &Data::from_value(&arg(1)));
+                let rows = self.db.find_by(
+                    model,
+                    &arg(0).display(),
+                    &self.as_stored(model, &arg(0).display(), &arg(1)),
+                );
                 rows.first()
                     .map(|r| self.row_value(model, r))
                     .unwrap_or(Value::Null)
@@ -2471,14 +2710,7 @@ impl<'o> Interp<'o> {
                     .borrow()
                     .fields
                     .iter()
-                    .map(|(k, v)| {
-                        let v = if let Value::Record(r) = v {
-                            r.borrow().get("id").cloned().unwrap_or(Value::Null)
-                        } else {
-                            v.clone()
-                        };
-                        (k.clone(), Data::from_value(&v))
-                    })
+                    .map(|(k, v)| (k.clone(), self.as_stored(model, k, v)))
                     .collect();
                 let rows: Vec<Row> = self
                     .db
@@ -2694,18 +2926,19 @@ impl<'o> Interp<'o> {
         let a = |i: usize| args.get(i).cloned().unwrap_or(Value::Null);
         let s = |i: usize| a(i).display();
         let n = |i: usize, this: &Self| -> R<f64> {
-            match a(i) {
-                Value::Num(x) => Ok(x),
-                other => Err(this.err(
-                    span,
-                    format!(
-                        "`{name}` needs a number here, but got {} {}.",
-                        article(other.type_name()),
-                        other.type_name()
-                    ),
-                    None,
-                )),
+            let v = a(i);
+            if let Some(x) = v.says_num() {
+                return Ok(x);
             }
+            Err(this.err(
+                span,
+                format!(
+                    "`{name}` needs a number here, but got {} {}.",
+                    article(v.type_name()),
+                    v.type_name()
+                ),
+                None,
+            ))
         };
         let list = |i: usize, this: &Self| -> R<Rc<RefCell<Vec<Value>>>> {
             match a(i) {
@@ -2749,6 +2982,8 @@ impl<'o> Interp<'o> {
             }
             "len" | "str_len" | "arrayLength" => Value::Num(match a(0) {
                 Value::Str(x) => x.chars().count(),
+                // How many digits, for the times when a word turns out to be a number.
+                n @ Value::Num(_) => n.display().chars().count(),
                 Value::List(l) => l.borrow().len(),
                 Value::Record(r) => r
                     .borrow()
@@ -2883,9 +3118,10 @@ impl<'o> Interp<'o> {
                 };
                 let mut nums = Vec::new();
                 for v in &items {
-                    match v {
-                        Value::Num(x) => nums.push(*x),
-                        other => {
+                    match v.says_num() {
+                        Some(x) => nums.push(x),
+                        None => {
+                            let other = v;
                             return Err(self.err(
                                 span,
                                 format!(
@@ -2894,7 +3130,7 @@ impl<'o> Interp<'o> {
                                     other.type_name()
                                 ),
                                 None,
-                            ))
+                            ));
                         }
                     }
                 }
@@ -3246,8 +3482,8 @@ impl<'o> Interp<'o> {
                 let mut line = String::new();
                 let _ = std::io::stdin().read_line(&mut line);
                 match line.trim() {
-                    "" => Value::str(default),
-                    answer => Value::str(answer),
+                    "" => a(1),
+                    answer => typed(answer),
                 }
             }
             "wait" => {
@@ -3649,12 +3885,7 @@ impl<'o> Interp<'o> {
         let path = args.first().map(Value::display).unwrap_or_default();
         let user = args.first().map(|u| u.get("id"));
         let form = match args.get(1) {
-            Some(Value::Record(r)) => r
-                .borrow()
-                .fields
-                .iter()
-                .map(|(k, v)| (k.clone(), v.display()))
-                .collect(),
+            Some(Value::Record(r)) => as_form(&r.borrow()),
             _ => vec![],
         };
         let method = args
@@ -3794,6 +4025,7 @@ impl<'o> Interp<'o> {
             | "item" | "empty" | "avatar" => Node::text(static_name(name), s(0)),
             "grid" if given(0).is_some() => Node::new("columns").attr("n", s(0)),
             "columns" => Node::new("columns").attr("n", s(0)),
+            "live" => Node::new("live"),
             "card" | "grid" | "row" | "stack" | "center" | "narrow" | "box" | "list" | "spacer"
             | "divider" => {
                 let mut node = Node::new(static_name(name));
@@ -4267,6 +4499,71 @@ $p.tags.push("fast")
 print("{$p.name} is {join($p.tags)}")
 "#);
         assert_eq!(out, "51\n4 true false R\n0 ADA\n1 GRACE\n2 LINUS\n13\nyes\n3628800\nRebecca is chill, fast\n");
+    }
+
+    /// Things people type before they've read anything, and what they expect to see.
+    #[test]
+    fn first_guesses_work() {
+        for (code, want) in [
+            ("print 0.1 + 0.2", "0.3"),
+            ("print -5", "-5"),
+            ("print -5.abs, (-5).abs, -2 ** 2", "5 5 -4"),
+            ("print (5 > 3) ? \"a\" : \"b\"", "a"),
+            ("print (1 + 2) * 3", "9"),
+            ("print(1 + 2)", "3"),
+            ("print (1, 2)", "1 2"),
+            ("print !true, not true", "false false"),
+            ("print 2 ** 3 ** 2, 1e3", "512 1000"),
+            (
+                "$n = \"Al\"\nprint \"Hi $n, $n.upper. That's $5.\"",
+                "Hi Al, AL. That's $5.",
+            ),
+            ("$n = \"Al\"\nprint 'Hi $n', \"\\$n\"", "Hi Al $n"),
+            ("print 5 is 5, 5 is not 5, 5 == \"5\"", "true false true"),
+            ("$u = { name: \"Al\" }\nprint $u.name is \"Al\"", "true"),
+            (
+                "$x = 5\nprint 1 < $x < 9, 1 < $x < 4, 9 >= $x >= 5",
+                "true false true",
+            ),
+            (
+                "$l = [1, 2, 3]\nprint $l[0..1], $l[1..9], \"hello\"[1..3]",
+                "[1, 2] [2, 3] ell",
+            ),
+            ("print [1, 2].length(), \"abc\".size()", "2 3"),
+            ("repeat 2 times { print \"x\" }", "x\nx"),
+            ("try { throw \"x\" } catch ($e) { print $e }", "x"),
+            (
+                "$a = \"3.50\"\nprint $a * 2, $a - 1, $a > 3, 10 / $a > 2",
+                "7 2.5 true true",
+            ),
+            ("print \"-\" * 3, \"0\" + 7, \"n\" + 7", "--- 07 n7"),
+            (
+                "print sum([\"1\", 2]), max(\"3\", 10), round(\"2.6\")",
+                "3 10 3",
+            ),
+            (
+                "print 3 in [\"3\"], match \"5\" { 5 => \"five\", else => \"?\" }",
+                "true five",
+            ),
+            (
+                "fn loop($n) { $n * 2 }\nprint loop(4)\n$y = loop 5\nprint $y",
+                "8\n10",
+            ),
+        ] {
+            assert_eq!(run(code).trim_end(), want, "{code}");
+        }
+    }
+
+    #[test]
+    fn adding_a_number_to_text_that_looks_like_one_asks_which() {
+        let parsed = super::super::parser::parse("$form = { age: \"36\" }\nprint $form.age + 1");
+        let mut out = Vec::new();
+        let mut it = Interp::new(&mut out, Arc::new(Db::memory()));
+        let e = it.run_file("x.rebecca", &parsed.program).unwrap_err();
+        assert!(e.message.contains("add these up or join them"), "{e:?}");
+        assert!(e.hint.unwrap().contains("num($form.age)"));
+        assert!(run_script("$s = \"1\"\n$s += 2").is_err());
+        assert_eq!(run("$s = \"a\"\n$s += 2\nprint $s"), "a2\n");
     }
 
     #[test]

@@ -58,6 +58,7 @@ pub enum Tok {
     Plus,
     Minus,
     Star,
+    Power,
     Slash,
     Percent,
     PlusEq,
@@ -76,7 +77,7 @@ pub enum Tok {
     Eof,
 }
 
-/// A piece of a string literal: plain text, or `{expression}` source to interpolate.
+/// A piece of a string literal: plain text, or the source of a `{expression}` or `$name` in it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StrPart {
     Lit(String),
@@ -92,6 +93,7 @@ pub struct Token {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LexError {
     pub message: String,
+    pub hint: Option<String>,
     pub span: Span,
 }
 
@@ -214,6 +216,14 @@ impl Lexer<'_> {
         });
     }
 
+    fn error(&mut self, message: impl Into<String>, hint: &str, span: Span) {
+        self.errors.push(LexError {
+            message: message.into(),
+            hint: Some(hint.to_string()),
+            span,
+        });
+    }
+
     fn newline(&mut self) {
         let (line, col) = (self.line, self.col);
         self.bump();
@@ -298,10 +308,11 @@ impl Lexer<'_> {
                         self.bump();
                     }
                     if self.i >= self.bytes.len() {
-                        self.errors.push(LexError {
-                            message: "This /* comment never ends. Add */ to close it.".into(),
-                            span: Span::new(line, col, 2),
-                        });
+                        self.error(
+                            "This /* comment never ends.",
+                            "Add */ to close it.",
+                            Span::new(line, col, 2),
+                        );
                     } else {
                         self.bump();
                         self.bump();
@@ -313,10 +324,11 @@ impl Lexer<'_> {
                     self.bump();
                     let name = self.word();
                     if name.is_empty() {
-                        self.errors.push(LexError {
-                            message: "A `$` needs a name after it, like `$count`.".into(),
-                            span: Span::new(line, col, 1),
-                        });
+                        self.error(
+                            "A `$` needs a name after it, like `$count`.",
+                            "Money is just a number here. The `$` goes in text, like \"$5\".",
+                            Span::new(line, col, 1),
+                        );
                     } else {
                         let len = name.len() as u32 + 1;
                         self.push(Tok::Var(name), line, col, len);
@@ -388,11 +400,34 @@ impl Lexer<'_> {
                 self.bump();
             }
         }
+        // 1e6 and 2.5e-3
+        let sign = usize::from(matches!(self.peek(1), b'+' | b'-'));
+        if matches!(self.peek(0), b'e' | b'E') && self.peek(1 + sign).is_ascii_digit() {
+            (0..=sign).for_each(|_| self.bump());
+            while self.peek(0).is_ascii_digit() {
+                self.bump();
+            }
+        }
         let text: String = self.src[start..self.i]
             .chars()
             .filter(|c| *c != '_')
             .collect();
         let len = (self.i - start) as u32;
+        // `1,000` would quietly be two numbers, 1 and 0.
+        let before = self.src[..start].strip_suffix(',').unwrap_or("");
+        let thousands = text.split('.').next().unwrap_or("");
+        if thousands.len() == 3
+            && thousands.starts_with('0')
+            && before.ends_with(|c: char| c.is_ascii_digit())
+        {
+            let first = before.len() - before.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+            let whole = &before[before.len() - first..];
+            self.error(
+                format!("`{whole},{text}` is two numbers here."),
+                &format!("Write `{whole}{text}`, or `{whole}_{text}` if that's easier to read."),
+                Span::new(line, col - first as u32 - 1, first as u32 + 1 + len),
+            );
+        }
         self.push(Tok::Num(text.parse().unwrap_or(0.0)), line, col, len);
     }
 
@@ -436,8 +471,28 @@ impl Lexer<'_> {
                 let code = self.src[cstart..self.i].to_string();
                 if self.peek(0) == b'}' {
                     self.bump();
+                } else {
+                    self.error(
+                        "This `{` in some text is never closed.",
+                        "`{$name}` puts a value in text. For the sign itself, write `\\{`.",
+                        Span::new(cl, cc - 1, 1),
+                    );
                 }
                 parts.push(StrPart::Code(code, Span::new(cl, cc, 1)));
+            }
+            b'$' if self.peek(1).is_ascii_alphabetic() || self.peek(1) == b'_' => {
+                if !lit.is_empty() {
+                    parts.push(StrPart::Lit(std::mem::take(lit)));
+                }
+                let (at, start) = (Span::new(self.line, self.col, 1), self.i);
+                self.bump();
+                self.word();
+                // "Hi $user.name." takes the name, and leaves the full stop.
+                while self.peek(0) == b'.' && self.peek(1).is_ascii_alphabetic() {
+                    self.bump();
+                    self.word();
+                }
+                parts.push(StrPart::Code(self.src[start..self.i].to_string(), at));
             }
             _ => {
                 let ch = self.src[self.i..].chars().next().unwrap();
@@ -464,10 +519,19 @@ impl Lexer<'_> {
         let mut lit = String::new();
         loop {
             if self.i >= self.bytes.len() || self.peek(0) == b'\n' {
-                self.errors.push(LexError {
-                    message: "This string is missing its closing quote.".into(),
-                    span: Span::new(line, col, (self.i - start) as u32),
-                });
+                let hint = if self.i >= self.bytes.len() || quote == b'"' {
+                    "Add a `\"` at the end. Text over several lines goes between `\"\"\"` and `\"\"\"`."
+                } else {
+                    "Add a `'` at the end. Text with a `'` in it goes between `\"` quotes."
+                };
+                // An open `{` explains the missing quote, and has been reported already.
+                if self.errors.last().is_none_or(|e| e.span.line != line) {
+                    self.error(
+                        "This string is missing its closing quote.",
+                        hint,
+                        Span::new(line, col, (self.i - start) as u32),
+                    );
+                }
                 return;
             }
             if self.peek(0) == quote {
@@ -488,10 +552,11 @@ impl Lexer<'_> {
         let (line, col) = (self.line, self.col);
         (0..3).for_each(|_| self.bump());
         let Some(end) = self.src[self.i..].find("\"\"\"").map(|n| self.i + n) else {
-            self.errors.push(LexError {
-                message: "This \"\"\" text never ends. Add \"\"\" to close it.".into(),
-                span: Span::new(line, col, 3),
-            });
+            self.error(
+                "This \"\"\" text never ends.",
+                "Add \"\"\" to close it.",
+                Span::new(line, col, 3),
+            );
             self.i = self.bytes.len();
             return;
         };
@@ -580,6 +645,7 @@ impl Lexer<'_> {
             }
             b"++" if ends_statement() => Some(Tok::PlusPlus),
             b"--" if ends_statement() => Some(Tok::MinusMinus),
+            b"**" => Some(Tok::Power),
             b"&&" => Some(Tok::And),
             b"||" => Some(Tok::Or),
             _ => None,
@@ -642,12 +708,48 @@ impl Lexer<'_> {
             }
             _ => {
                 let ch = self.src[self.i..].chars().next().unwrap();
-                self.errors.push(LexError {
-                    message: format!("Rebecca doesn't know what `{ch}` means here."),
-                    span: Span::new(line, col, 1),
-                });
+                let hint = match ch {
+                    '“' | '”' | '„' | '‘' | '’' | '«' | '»' => {
+                        "These are curly quotes, often from copied text. Type a straight `\"` instead."
+                    }
+                    '`' => "Text goes between `\"` quotes. `{$name}` works in all of it.",
+                    '^' => "For powers, write `2 ** 8`.",
+                    '&' => "Write `and`.",
+                    '|' => "Write `or`.",
+                    '\\' => "Nothing is needed to carry on: lines inside `(` or `[` can be as many as you like.",
+                    '@' | '~' => "Delete it, or put it in quotes if it's part of some text.",
+                    _ => "If it's part of some text, put the text in `\"` quotes.",
+                };
+                self.error(
+                    format!("Rebecca doesn't know what `{ch}` means here."),
+                    hint,
+                    Span::new(line, col, 1),
+                );
+                // One mistake is enough for a whole piece of text in the wrong quotes.
+                let close = match ch {
+                    '`' => Some('`'),
+                    '“' | '„' | '”' => Some('”'),
+                    '‘' | '’' => Some('’'),
+                    '«' => Some('»'),
+                    _ => None,
+                };
                 self.i += ch.len_utf8();
                 self.col += ch.len_utf8() as u32;
+                let rest = self.src[self.i..].lines().next().unwrap_or("");
+                // The rest of the line makes sense with what was meant.
+                if let Some(tok) = match ch {
+                    '^' => Some(Tok::Power),
+                    '&' => Some(Tok::And),
+                    '|' => Some(Tok::Or),
+                    _ => None,
+                } {
+                    self.push(tok, line, col, 1);
+                }
+                if let Some(end) = close.and_then(|c| rest.find(c).map(|n| n + c.len_utf8())) {
+                    let text = rest[..end].to_string();
+                    text.chars().for_each(|c| self.bump_char(c));
+                    self.push(Tok::Str(vec![StrPart::Lit(text)]), line, col, 1);
+                }
                 return;
             }
         };
@@ -697,6 +799,40 @@ mod tests {
         let Tok::Str(parts) = &k[0] else { panic!() };
         assert_eq!(parts.len(), 3);
         assert!(matches!(&parts[1], StrPart::Code(c, _) if c == "$name"));
+    }
+
+    #[test]
+    fn a_name_in_text_needs_no_braces() {
+        let k = kinds("\"Hi $user.name. It's $5, or \\$five.\"");
+        let Tok::Str(parts) = &k[0] else { panic!() };
+        assert!(matches!(&parts[1], StrPart::Code(c, _) if c == "$user.name"));
+        assert_eq!(parts[2], StrPart::Lit(". It's $5, or $five.".into()));
+    }
+
+    #[test]
+    fn mistakes_in_numbers_and_quotes_are_explained_once() {
+        for (src, message) in [
+            ("print 1,000", "`1,000` is two numbers here."),
+            ("print 25,000.50", "`25,000.50` is two numbers here."),
+            (
+                "print “hi there”",
+                "Rebecca doesn't know what `“` means here.",
+            ),
+            (
+                "print `hi ${1}`",
+                "Rebecca doesn't know what ``` means here.",
+            ),
+            ("print \"{\"", "This `{` in some text is never closed."),
+        ] {
+            let errors = lex(src).1;
+            assert_eq!(errors.len(), 1, "{src}: {errors:?}");
+            assert_eq!(errors[0].message, message);
+        }
+        for fine in ["[100,200,300]", "[1, 000]", "[7,0]"] {
+            assert_eq!(lex(fine).1, vec![], "{fine}");
+        }
+        assert_eq!(kinds("1.5e3 2em")[0], Tok::Num(1500.0));
+        assert_eq!(kinds("2em")[..2], [Tok::Num(2.0), Tok::Ident("em".into())]);
     }
 
     #[test]

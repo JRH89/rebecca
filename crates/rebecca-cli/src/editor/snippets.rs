@@ -25,6 +25,7 @@ pub const SNIPPETS: &[(&str, &str, &str)] = &[
     ("grid", "grid {\n  $0\n}", "cards in columns"),
     ("columns", "columns 2 {\n  $0\n}", "this many columns"),
     ("row", "row {\n  $0\n}", "items side by side"),
+    ("live", "live {\n  $0\n}", "keeps itself up to date"),
     (
         "popup",
         "popup \"$0\" {\n  \n}",

@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
+mod bundle;
 mod chill_cmd;
 mod editor;
 mod learn;
@@ -70,6 +71,9 @@ pub(crate) fn run_compile_ceremony(fast_flag: bool, ci_forgive: bool) {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if let Some(code) = bundle::run_packed(&args) {
+        return code;
+    }
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         print_usage();
         return ExitCode::SUCCESS;

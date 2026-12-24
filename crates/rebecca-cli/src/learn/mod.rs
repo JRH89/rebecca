@@ -165,6 +165,7 @@ impl Teacher {
         for (command, what) in [
             (format!("serve {FOLDER}"), "see your site"),
             (format!("edit {FOLDER}"), "keep working on it"),
+            (format!("build {FOLDER}"), "put it online"),
             ("chill".into(), "everything the language can do"),
             ("new shop".into(), "start something new"),
         ] {

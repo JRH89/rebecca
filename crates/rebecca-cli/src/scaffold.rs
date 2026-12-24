@@ -246,7 +246,7 @@ pub fn new_app(name: &str) -> Result<Vec<String>, String> {
     write_new(&root.join("app.rebecca"), &starter, &mut made)?;
     write_new(&root.join("look.rebecca"), LOOK, &mut made)?;
     write_new(&root.join("tests.rebecca"), TESTS, &mut made)?;
-    write_new(&root.join(".gitignore"), "db/\n", &mut made)?;
+    write_new(&root.join(".gitignore"), "db/\nbuild/\n", &mut made)?;
     write_new(&root.join("public/.keep"), "", &mut made)?;
     fs::create_dir_all(root.join("app")).map_err(|e| e.to_string())?;
     let _ = std::process::Command::new("git")

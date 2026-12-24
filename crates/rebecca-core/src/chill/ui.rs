@@ -2,6 +2,7 @@
 //! Apps never write HTML or JavaScript: everything here is escaped, and styled by `style`.
 
 use super::chart::Chart;
+use super::interp::NUMBERS;
 use super::markdown;
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -57,6 +58,23 @@ pub fn escape(s: &str) -> String {
         }
     }
     out
+}
+
+/// Whether any part of the page updates by itself.
+pub fn has_live(nodes: &[Node]) -> bool {
+    nodes
+        .iter()
+        .any(|n| n.kind == "live" || has_live(&n.children))
+}
+
+/// The fields of a form that are for numbers, so they arrive as numbers.
+fn number_fields<'a>(nodes: &'a [Node], names: &mut Vec<&'a str>) {
+    for n in nodes {
+        if n.kind == "field" && n.get("type") == "number" {
+            names.push(n.get("name"));
+        }
+        number_fields(&n.children, names);
+    }
 }
 
 /// Only same-site paths and http(s) links are allowed in href/src, so `javascript:` can't sneak in.
@@ -141,6 +159,11 @@ fn render_node(n: &Node, out: &mut String) {
         "stack" => wrap("div", "stack", n, out),
         "box" => wrap("div", "box", n, out),
         "narrow" => wrap("div", "narrow", n, out),
+        "live" => {
+            out.push_str("<div class=\"live\" aria-live=\"polite\" data-live>");
+            render(&n.children, out);
+            out.push_str("</div>");
+        }
         "list" => wrap("ul", "list", n, out),
         "item" => wrap("li", "", n, out),
         "badge" => wrap("span", &format!("badge {}", n.get("tone")), n, out),
@@ -308,6 +331,14 @@ fn render_node(n: &Node, out: &mut String) {
                     escape(n.get("method"))
                 ));
             }
+            let mut numbers = Vec::new();
+            number_fields(&n.children, &mut numbers);
+            if !search && !numbers.is_empty() {
+                out.push_str(&format!(
+                    "<input type=\"hidden\" name=\"{NUMBERS}\" value=\"{}\">",
+                    escape(&numbers.join("|"))
+                ));
+            }
             render(&n.children, out);
             out.push_str("</form>");
         }
@@ -377,7 +408,9 @@ fn render_node(n: &Node, out: &mut String) {
                         "" => String::new(),
                         t => format!(" placeholder=\"{}\"", escape(t)),
                     };
-                    out.push_str(&format!("<input type=\"{ty}\" name=\"{name}\" value=\"{value}\"{hint}{req}>"));
+                    // Without this, browsers refuse 2.5.
+                    let step = if ty == "number" { " step=\"any\"" } else { "" };
+                    out.push_str(&format!("<input type=\"{ty}\" name=\"{name}\" value=\"{value}\"{step}{hint}{req}>"));
                 }
             }
             if !err.is_empty() {
@@ -532,6 +565,23 @@ fn bar(s: &Shell, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn number_fields_take_decimals() {
+        let field = Node::new("field")
+            .attr("name", "price")
+            .attr("type", "number");
+        let mut out = String::new();
+        render(
+            &[Node {
+                children: vec![field],
+                ..Node::new("form")
+            }],
+            &mut out,
+        );
+        assert!(out.contains("step=\"any\""), "{out}");
+        assert!(out.contains("name=\"_numbers\" value=\"price\""), "{out}");
+    }
 
     #[test]
     fn escapes_text_and_blocks_javascript_urls() {

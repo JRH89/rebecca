@@ -39,6 +39,7 @@
   Leave it running. When you save a file, the page in your browser updates
   itself, and when there's a mistake it shows you where.
 
+      rebecca serve --public         and open it on your phone, too
       rebecca edit                   the editor
       rebecca test                   run your tests
       rebecca format                 tidy the indentation
@@ -57,8 +58,7 @@
 
   An app is app.rebecca plus any .rebecca files next to it or in app/. They
   all share their models, functions and styles, in any order. Files in
-  public/ are served at /public/... Data lives in db/app.log. When it goes
-  live, use `rebecca serve --prod` to keep error details to yourself.
+  public/ are served at /public/... Data lives in db/app.log.
 
 
   THE LANGUAGE
@@ -66,8 +66,9 @@
       $name = "Ada"                          # variables start with $
       $tags = ["fast", "chill"]              # a list, counted from 0
       $user = { name: "Ada", age: 36 }       # a record
-      print "Hi {$user.name}!"               # {...} works inside strings
-      print 'Hi {$user.name}!'               # in either kind
+      print "Hi $name!"                      # a name works inside text
+      print "Next year: {$user.age + 1}"     # and {...} takes anything
+      print $tags[0], $tags[-1], $tags[0..1] # first, last, first two
       $poem = """
         Roses are red,
         this one has two lines.
@@ -90,6 +91,8 @@
         print "Not yet"
       }
       unless $tags { print "No tags" }       # empty things count as false
+      if $name is "Ada" { print "Hello!" }   # `is` and `is not`, or == and !=
+      if 13 <= $user.age <= 19 { print "A teenager" }
 
       $size = match $user.age {
         0..12 => "small"
@@ -129,6 +132,11 @@
       print $user.nickname ?? "no nickname"  # use this if it's null
       print $user.boss?.name                 # null, not an error
       $both = [...$tags, "extra"]            # copy one into another
+
+  What people type is a number when it looks like one:
+
+      $age = ask "How old are you?"
+      print "Next year you'll be {$age + 1}."
 
   When things go wrong:
 
@@ -177,7 +185,7 @@
     Words    heading subheading text muted small strong code quote badge
              alert empty
     Layout   page section hero card box row columns grid stack center narrow
-             spacer divider details popup
+             spacer divider details popup live
     Things   link button image table list item stat avatar progress
              chart markdown pagination
     Forms    form field textarea checkbox select submit
@@ -290,7 +298,7 @@
   ADDRESSES AND FORMS
 
       get "/posts/:id" {                     # :id arrives as $id
-        "Post number {$id}"
+        "Post number $id"
       }
       post "/contact" {                      # what was typed is in $form
         print $form.email
@@ -305,6 +313,9 @@
           submit "Send"
         }
       }
+
+  A `field "age", type: "number"` arrives as a number, ready to add up. Text
+  that says a number works with `-`, `*`, `/` and `<`, and `5 == "5"`.
 
   Also $query (the ?a=b part), $params (all of it) and $files (uploads). Also
   put, patch and delete. In a route you can use redirect, flash "Hi",
@@ -369,6 +380,31 @@
   it makes, so you can replace them one at a time.
 
 
+  LIVE PAGES
+
+  Whatever is in a `live` block keeps itself up to date. When anybody changes
+  something, everybody looking at the page sees it. This is a whole chat:
+
+      model Message {
+        name: text required
+        text: text required
+      }
+      get "/" {
+        page "Chat" {
+          live {
+            for $m in Message.latest(20) { text "{$m.name}: {$m.text}" }
+          }
+          form Message, to: "/say"
+        }
+      }
+      post "/say" {
+        Message.create $form
+        redirect "/"
+      }
+
+  Nobody loses what they were typing, and the page stays where it was.
+
+
   AGAIN AND AGAIN
 
       every 10 minutes { print "Still here" }
@@ -397,8 +433,9 @@
   only the owner change things. Without one, anybody can change anything.
 
   Passwords are hashed with PBKDF2-SHA256 (210,000 rounds), sessions are
-  HttpOnly cookies, and pages ship with a strict security policy. A live app
-  sends no JavaScript at all.
+  HttpOnly cookies, and pages ship with a strict security policy. The only
+  JavaScript a finished app sends is a small script on pages with a `live`
+  block, and those pages work without it too.
 
 
   TESTS
@@ -413,6 +450,25 @@
       }
 
   `log_in($user)` makes the rest of a test happen as that person.
+
+
+  PUT IT ONLINE
+
+      rebecca build
+
+  This runs your tests and makes one program, build/blog, with your whole app
+  in it. Copy it to a server and start it there. Nothing to install:
+
+      ./blog --public
+
+  Its data is in blog-data, next to it, and stays there when you copy a newer
+  version over the old one. `--port 80` picks a port, and so does PORT, which
+  many hosts set for you. For https, use a host that adds it, or put Caddy in
+  front. It runs on the same kind of computer that built it, and building on a
+  Mac doesn't work yet.
+
+  Or copy the folder, and use `rebecca serve --prod --public`. `--prod` keeps
+  error details to yourself.
 
 
   WHEN IT BREAKS

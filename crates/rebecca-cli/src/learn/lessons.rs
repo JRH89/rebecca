@@ -367,6 +367,26 @@ pub const WEBSITE: &[Lesson] = &[
         ..LESSON
     },
     Lesson {
+        title: "Keep it fresh",
+        teach: "What's in a `live` block keeps itself up to date. When someone changes something,\neverybody who's looking sees it right away, without loading the page again.",
+        example: "live {\n  text \"{Pet.count} pets so far\"\n}",
+        task: "Put your messages in a `live` block. Then open your site in two windows, and leave a\nmessage in one of them.",
+        checks: &[
+            (
+                "\"data-live>\" in visit(\"/\").html",
+                "Nothing on your home page is live yet. Put `live {` before your `for`, and `}` after it.",
+            ),
+            (
+                "Message.create({ name: \"Guido\", words: \"What a lively place\" })\n\"What a lively place\" in visit(\"/\").html.split(\"data-live>\").last",
+                "There's a `live` block, but the messages aren't in it.",
+            ),
+        ],
+        hint: "The whole `for` goes inside: `live { for $message in Message.all { ... } }`.",
+        replaces: "    for $message in Message.all {\n      card {\n        strong $message.name\n        text $message.words\n      }\n    }\n",
+        answer: "    live {\n      for $message in Message.all {\n        card {\n          strong $message.name\n          text $message.words\n        }\n      }\n    }\n",
+        ..LESSON
+    },
+    Lesson {
         title: "Let people in",
         teach: "Accounts are a lot of work to make. Here it's one word, `auth`: you get pages to sign\nup, log in and log out, and passwords are stored safely. `$user` is whoever is logged in.",
         example: "auth",

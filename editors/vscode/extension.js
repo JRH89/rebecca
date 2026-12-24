@@ -224,12 +224,44 @@ function activate(context) {
               typeof item.kind === "number" ? item.kind - 1 : vscode.CompletionItemKind.Text
             );
             if (item.detail) ci.detail = item.detail;
+            if (item.insertText) ci.insertText = item.insertText;
+            if (item.sortText) ci.sortText = item.sortText;
             return ci;
           });
         },
       },
       "$",
       "."
+    ),
+    vscode.languages.registerColorProvider(
+      { language: "rebecca" },
+      {
+        async provideDocumentColors(doc) {
+          const result = await client.sendRequest("textDocument/documentColor", {
+            textDocument: { uri: doc.uri.toString() },
+          });
+          if (!Array.isArray(result)) return [];
+          return result.map(({ range, color }) => {
+            const where = new vscode.Range(
+              new vscode.Position(range.start.line, range.start.character),
+              new vscode.Position(range.end.line, range.end.character)
+            );
+            const { red, green, blue, alpha } = color;
+            return new vscode.ColorInformation(
+              where,
+              new vscode.Color(red, green, blue, alpha)
+            );
+          });
+        },
+        async provideColorPresentations(color) {
+          const { red, green, blue, alpha } = color;
+          const result = await client.sendRequest("textDocument/colorPresentation", {
+            color: { red, green, blue, alpha },
+          });
+          if (!Array.isArray(result)) return [];
+          return result.map((p) => new vscode.ColorPresentation(p.label));
+        },
+      }
     ),
     vscode.languages.registerDefinitionProvider(
       { language: "rebecca" },

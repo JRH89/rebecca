@@ -3,48 +3,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use rebecca_core::chill::ast::Stmt as ChillStmt;
-use rebecca_core::chill::interp::{BUILTINS, UI_BUILTINS};
-use rebecca_core::chill::lexer::KEYWORDS as CHILL_KEYWORDS;
+use rebecca_core::chill::assist::{self, Kind};
 
 use crate::json::Json;
-
-const CHILL_DOCS: &[(&str, &str)] = &[
-    ("page", "`page(\"Title\") { ... }` — sets the page title and holds page elements."),
-    ("heading", "`heading(\"Text\")` — renders an `<h1>` title."),
-    ("subheading", "`subheading(\"Text\")` — renders an `<h2>` section title."),
-    ("text", "`text(\"Paragraph\")` — renders an escaped paragraph."),
-    ("muted", "`muted(\"Quiet text\")` — renders muted helper text."),
-    ("card", "`card { ... }` — renders a styled bordered container."),
-    ("grid", "`grid { ... }` — responsive multi-column layout."),
-    ("row", "`row { ... }` — horizontal flex row."),
-    ("hero", "`hero(\"Title\", \"Subtitle\") { ... }` — hero banner header."),
-    ("button", "`button(\"Label\", \"/path\", \"ghost\"|\"danger\")` — styled link button."),
-    ("link", "`link(\"Label\", \"/path\")` — safe hyperlink (`javascript:` blocked)."),
-    ("form", "`form(\"/path\", \"put\"|\"delete\"|\"multipart\") { ... }` or `form(Model, \"/path\", $rec)` — CSRF-protected form."),
-    ("field", "`field(\"name\", \"Label\", \"text\"|\"email\"|\"password\"|\"number\"|\"file\", $value)` — form input."),
-    ("table", "`table($records, [\"col\", ...])` — auto-formatted data table."),
-    ("pagination", "`pagination($page_obj, \"/posts\")` — Previous / Page X of Y / Next controls."),
-    ("progress", "`progress($value, $max, \"Label\")` — responsive progress bar toward a goal."),
-    ("badge", "`badge(\"Text\", \"success\"|\"danger\"|\"warning\")` — status pill."),
-    ("alert", "`alert(\"Text\", \"success\"|\"danger\"|\"warning\")` — callout banner."),
-    ("app", "`app({ name: \"App\", color: \"purple\" })` — configure app title and accent theme."),
-    ("nav", "`nav(\"Posts\", \"/posts\")` — add a top navigation bar link."),
-    ("auth", "`auth` — enables `/signup`, `/login`, `/logout`, `User` model, and PBKDF2-SHA256 sessions."),
-    ("require_login", "`require_login()` — redirects guests to `/login?next=...` and returns current `User`."),
-    ("current_user", "`current_user()` — returns the logged-in `User` record, or `null`."),
-    ("logged_in", "`logged_in()` — returns `true` if a user is logged in."),
-    ("redirect", "`redirect(\"/path\", \"Optional flash\")` — 303 redirect with optional flash message."),
-    ("flash", "`flash(\"Message\")` — sets a one-time flash banner."),
-    ("json", "`json($value)` — sends a JSON API response."),
-    ("status", "`status(422)` — sets the HTTP status code."),
-    ("not_found", "`not_found()` — sends a 404 Not Found page."),
-    ("save_upload", "`save_upload($files.photo, \"optional.png\")` — saves an uploaded file under `/public/uploads/`."),
-    ("paginate", "`Model.paginate($page, $per_page)` — returns `{ items, page, total, total_pages, has_prev, has_next }`."),
-    ("search", "`Model.search(\"field\", $query)` — case-insensitive substring search."),
-    ("order_by", "`Model.order_by(\"field\", \"desc\"|\"asc\")` — sorts model rows."),
-    ("model", "`model Post { title: text required }` — declares a persistent database table."),
-];
 
 const HOSTILE_DOCS: &[(&str, &str)] = &[
     ("IO_PrintLineEx", "`IO_PrintLineEx($val)` — Prints a line to stdout. Named after Win32 trauma."),
@@ -93,26 +54,19 @@ fn word_at(text: &str, line: usize, character: usize) -> Option<String> {
 }
 
 pub fn hover(text: &str, line: usize, character: usize) -> Json {
-    let Some(word) = word_at(text, line, character) else {
-        return Json::Null;
+    let doc = if rebecca_core::chill::is_chill(text) {
+        assist::hover(text, line, character)
+            .into_iter()
+            .next()
+            .map(|(usage, about)| format!("```rebecca\n{usage}\n```\n{about}"))
+    } else {
+        word_at(text, line, character).and_then(|word| {
+            HOSTILE_DOCS
+                .iter()
+                .find(|(k, _)| *k == word)
+                .map(|(_, d)| (*d).to_string())
+        })
     };
-    let is_chill = rebecca_core::chill::is_chill(text);
-    let table = if is_chill { CHILL_DOCS } else { HOSTILE_DOCS };
-    let doc = table
-        .iter()
-        .find(|(k, _)| *k == word)
-        .map(|(_, d)| (*d).to_string())
-        .or_else(|| {
-            if is_chill && BUILTINS.contains(&word.as_str()) {
-                Some(format!(
-                    "`{word}(...)` — Rebecca built-in function (also callable as `$x.{word}()`)."
-                ))
-            } else if is_chill && UI_BUILTINS.contains(&word.as_str()) {
-                Some(format!("`{word}` — Rebecca UI page component."))
-            } else {
-                None
-            }
-        });
 
     let Some(markdown) = doc else {
         return Json::Null;
@@ -127,26 +81,47 @@ pub fn hover(text: &str, line: usize, character: usize) -> Json {
     Json::Object(result)
 }
 
-pub fn completion(text: &str, line: usize, character: usize) -> Json {
-    let prefix = word_at(text, line, character).unwrap_or_default();
-    let is_chill = rebecca_core::chill::is_chill(text);
-    let mut seen = HashSet::new();
+/// Suggestions at the cursor. `others` is the text of the app's other open files.
+pub fn completion(text: &str, others: &[String], line: usize, character: usize) -> Json {
     let mut items = Vec::new();
-
-    let mut push = |label: &str, kind: f64, detail: &str| {
-        if !prefix.is_empty() && !label.starts_with(&prefix) {
-            return;
-        }
-        if !seen.insert(label.to_string()) {
-            return;
-        }
+    let mut push = |label: &str, insert: &str, kind: f64, detail: &str| {
         let mut obj = BTreeMap::new();
         obj.insert("label".into(), Json::String(label.to_string()));
+        obj.insert("insertText".into(), Json::String(insert.to_string()));
         obj.insert("kind".into(), Json::Number(kind));
         obj.insert("detail".into(), Json::String(detail.to_string()));
+        // Keep the order they're offered in, instead of the alphabet.
+        obj.insert(
+            "sortText".into(),
+            Json::String(format!("{:04}", items.len())),
+        );
         items.push(Json::Object(obj));
     };
 
+    if rebecca_core::chill::is_chill(text) {
+        for s in assist::suggest(text, others, line, character) {
+            let kind = match s.kind {
+                Kind::Variable => 6.0,
+                Kind::Function => 3.0,
+                Kind::Element => 7.0,
+                Kind::Keyword => 14.0,
+                Kind::Model => 22.0,
+                Kind::Field => 5.0,
+                Kind::Style => 10.0,
+                Kind::Color => 16.0,
+            };
+            push(&s.label, &s.insert, kind, &s.detail);
+        }
+        return Json::Array(items);
+    }
+
+    let prefix = word_at(text, line, character).unwrap_or_default();
+    let mut seen = HashSet::new();
+    let mut push = |label: &str, kind: f64, detail: &str| {
+        if label.starts_with(&prefix) && seen.insert(label.to_string()) {
+            push(label, label, kind, detail);
+        }
+    };
     // Collect $variables declared in document
     for part in text.split('$').skip(1) {
         let name: String = part
@@ -154,154 +129,143 @@ pub fn completion(text: &str, line: usize, character: usize) -> Json {
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
             .collect();
         if !name.is_empty() {
-            let var = format!("${name}");
-            push(&var, 6.0, "variable");
+            push(&format!("${name}"), 6.0, "variable");
         }
     }
-
-    if is_chill {
-        let parsed = rebecca_core::chill::parser::parse(text);
-        for stmt in &parsed.program {
-            match stmt {
-                ChillStmt::Model(m) => {
-                    push(&m.name, 7.0, "model");
-                    for method in [
-                        "all", "latest", "count", "first", "last", "find", "find_by", "where",
-                        "paginate", "search", "order_by", "create", "update", "delete",
-                    ] {
-                        push(method, 2.0, "model method");
-                    }
-                }
-                ChillStmt::Fn(f) => push(&f.name, 3.0, "function"),
-                _ => {}
-            }
-        }
-        for &b in UI_BUILTINS {
-            push(b, 7.0, "UI element");
-        }
-        for &b in BUILTINS {
-            push(b, 3.0, "built-in");
-        }
-        for &kw in CHILL_KEYWORDS {
-            push(kw, 14.0, "keyword");
-        }
-    } else {
-        for &(name, doc) in HOSTILE_DOCS {
-            push(name, 3.0, doc);
-        }
-        for kw in [
-            "package", "public", "static", "final", "class", "extends", "void", "main", "throws",
-            "function", "return", "try", "catch", "finally", "throw", "switch", "case", "default",
-            "goto", "while", "do", "end", "typeof", "as", "any",
-        ] {
-            push(kw, 14.0, "keyword");
-        }
+    for &(name, doc) in HOSTILE_DOCS {
+        push(name, 3.0, doc);
     }
-
+    for kw in [
+        "package", "public", "static", "final", "class", "extends", "void", "main", "throws",
+        "function", "return", "try", "catch", "finally", "throw", "switch", "case", "default",
+        "goto", "while", "do", "end", "typeof", "as", "any",
+    ] {
+        push(kw, 14.0, "keyword");
+    }
     Json::Array(items)
 }
 
-pub fn definition(uri: &str, text: &str, line: usize, character: usize) -> Json {
+/// The colors in a file's styles, so the editor can draw a swatch next to each.
+pub fn colors(text: &str) -> Json {
+    if !rebecca_core::chill::is_chill(text) {
+        return Json::Array(vec![]);
+    }
+    let found = assist::colors(text).into_iter().map(|(span, c)| {
+        let color = [
+            ("red", c.r / 255.0),
+            ("green", c.g / 255.0),
+            ("blue", c.b / 255.0),
+            ("alpha", c.a),
+        ];
+        let color = color.map(|(k, v)| (k.to_string(), Json::Number(v)));
+        Json::Object(BTreeMap::from([
+            ("range".into(), range_of(span)),
+            ("color".into(), Json::Object(color.into())),
+        ]))
+    });
+    Json::Array(found.collect())
+}
+
+/// What to write for a color picked in the editor.
+pub fn color_text(r: f64, g: f64, b: f64, a: f64) -> Json {
+    let part = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let mut hex = format!("#{:02x}{:02x}{:02x}", part(r), part(g), part(b));
+    if a < 1.0 {
+        hex.push_str(&format!("{:02x}", part(a)));
+    }
+    Json::Array(vec![Json::Object(BTreeMap::from([(
+        "label".into(),
+        Json::String(hex),
+    )]))])
+}
+
+fn range_of(span: rebecca_core::Span) -> Json {
+    let at = |character: u32| {
+        Json::Object(BTreeMap::from([
+            ("line".into(), Json::Number(span.line as f64)),
+            ("character".into(), Json::Number(character as f64)),
+        ]))
+    };
+    Json::Object(BTreeMap::from([
+        ("start".into(), at(span.col)),
+        ("end".into(), at(span.col + span.len)),
+    ]))
+}
+
+/// Where a function, model, style or animation of this name is declared in a file.
+fn declaration(text: &str, word: &str) -> Option<rebecca_core::Span> {
+    let file = assist::declared(text);
+    let functions = file.functions.iter().map(|(n, s)| (n.as_str(), *s));
+    let models = file.models.iter().map(|m| (m.name.as_str(), m.span));
+    let animations = file.animations.iter().map(|a| (a.name.as_str(), a.span));
+    let styles = file.style_names();
+    functions
+        .chain(models)
+        .chain(animations)
+        .chain(styles.iter().map(|(n, s)| (n.as_str(), *s)))
+        .find(|(n, _)| *n == word)
+        .map(|(_, s)| s)
+}
+
+/// Where the thing under the cursor comes from. `others` is the app's other files, as (address,
+/// text).
+pub fn definition(
+    uri: &str,
+    text: &str,
+    others: &[(String, String)],
+    line: usize,
+    character: usize,
+) -> Json {
     let Some(word) = word_at(text, line, character) else {
         return Json::Null;
     };
 
-    let target_span = if rebecca_core::chill::is_chill(text) {
-        let parsed = rebecca_core::chill::parser::parse(text);
-        let mut found = None;
-        for stmt in &parsed.program {
-            match stmt {
-                ChillStmt::Fn(f) if f.name == word => {
-                    found = Some(f.span);
-                    break;
-                }
-                ChillStmt::Model(m) if m.name == word => {
-                    found = Some(m.span);
-                    break;
-                }
-                _ => {}
-            }
-        }
+    let found = if rebecca_core::chill::is_chill(text) {
+        let here = declaration(text, &word).map(|s| (uri, s));
+        here.or_else(|| {
+            others
+                .iter()
+                .find_map(|(u, t)| declaration(t, &word).map(|s| (u.as_str(), s)))
+        })
         // Fallback: first assignment of $var
-        if found.is_none() && word.starts_with('$') {
-            for (i, l) in text.lines().enumerate() {
-                if let Some(col) = l.find(&format!("{word} =")) {
-                    found = Some(rebecca_core::Span::new(
-                        i as u32,
-                        col as u32,
-                        word.len() as u32,
-                    ));
-                    break;
-                }
-            }
-        }
-        found
+        .or_else(|| {
+            let start = format!("{word} =");
+            let (i, col) = text
+                .lines()
+                .enumerate()
+                .find_map(|(i, l)| Some((i, l.find(&start)?)))?;
+            word.starts_with('$').then(|| {
+                (
+                    uri,
+                    rebecca_core::Span::new(i as u32, col as u32, word.len() as u32),
+                )
+            })
+        })
     } else {
         let parsed = rebecca_core::parse(text);
         parsed.program.and_then(|p| {
             p.methods
                 .into_iter()
                 .find(|m| m.name == word)
-                .map(|m| m.span)
+                .map(|m| (uri, m.span))
         })
     };
 
-    let Some(span) = target_span else {
+    let Some((uri, span)) = found else {
         return Json::Null;
     };
-
-    let mut start = BTreeMap::new();
-    start.insert("line".into(), Json::Number(span.line as f64));
-    start.insert("character".into(), Json::Number(span.col as f64));
-    let mut end = BTreeMap::new();
-    end.insert("line".into(), Json::Number(span.line as f64));
-    end.insert(
-        "character".into(),
-        Json::Number((span.col + span.len) as f64),
-    );
-
-    let mut range = BTreeMap::new();
-    range.insert("start".into(), Json::Object(start));
-    range.insert("end".into(), Json::Object(end));
-
-    let mut loc = BTreeMap::new();
-    loc.insert("uri".into(), Json::String(uri.to_string()));
-    loc.insert("range".into(), Json::Object(range));
-    Json::Object(loc)
+    Json::Object(BTreeMap::from([
+        ("uri".into(), Json::String(uri.to_string())),
+        ("range".into(), range_of(span)),
+    ]))
 }
 
 pub fn format_document(text: &str) -> Json {
-    let indent_step = if rebecca_core::chill::is_chill(text) {
-        2usize
+    let formatted = if rebecca_core::chill::is_chill(text) {
+        assist::tidy(text)
     } else {
-        4usize
+        format_enterprise(text)
     };
-    let mut formatted = String::with_capacity(text.len());
-    let mut depth = 0usize;
-
-    for raw in text.lines() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            formatted.push('\n');
-            continue;
-        }
-        if trimmed.starts_with('}') || trimmed == "end" {
-            depth = depth.saturating_sub(1);
-        }
-        if trimmed.starts_with('#') {
-            formatted.push_str(trimmed);
-        } else {
-            formatted.push_str(&" ".repeat(depth * indent_step));
-            formatted.push_str(trimmed);
-        }
-        formatted.push('\n');
-
-        let opens_brace = trimmed.ends_with('{');
-        let opens_do = trimmed.ends_with(" do");
-        if opens_brace || opens_do {
-            depth += 1;
-        }
-    }
 
     let line_count = text.lines().count() as f64;
     let mut start = BTreeMap::new();
@@ -319,6 +283,30 @@ pub fn format_document(text: &str) -> Json {
     edit.insert("newText".into(), Json::String(formatted));
 
     Json::Array(vec![Json::Object(edit)])
+}
+
+fn format_enterprise(text: &str) -> String {
+    let mut formatted = String::with_capacity(text.len());
+    let mut depth = 0usize;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            formatted.push('\n');
+            continue;
+        }
+        if trimmed.starts_with('}') || trimmed == "end" {
+            depth = depth.saturating_sub(1);
+        }
+        if !trimmed.starts_with('#') {
+            formatted.push_str(&" ".repeat(depth * 4));
+        }
+        formatted.push_str(trimmed);
+        formatted.push('\n');
+        if trimmed.ends_with('{') || trimmed.ends_with(" do") {
+            depth += 1;
+        }
+    }
+    formatted
 }
 
 #[cfg(test)]
@@ -349,13 +337,13 @@ mod tests {
     #[test]
     fn completion_and_definition_work_for_chill() {
         let src = "#define CHILL\nmodel Post { title: text }\nfn greet($x) { return $x }\n$msg = greet(\"hi\")\n";
-        let comps = completion(src, 3, 2);
+        let comps = completion(src, &[], 3, 2);
         let arr = comps.as_array().unwrap();
         assert!(arr
             .iter()
             .any(|i| i.get("label").and_then(Json::as_str) == Some("$msg")));
 
-        let def = definition("file:///app.rebecca", src, 3, 9);
+        let def = definition("file:///app.rebecca", src, &[], 3, 9);
         assert_eq!(
             def.get("range")
                 .and_then(|r| r.get("start"))
@@ -375,6 +363,47 @@ mod tests {
         assert_eq!(
             new_text,
             "#define CHILL\nget \"/\" {\n  page(\"Hi\") {\n    text(\"ok\")\n  }\n}\n"
+        );
+    }
+
+    #[test]
+    fn styles_have_help_suggestions_and_swatches() {
+        let src = "#define CHILL\nstyle card.fancy { padding: 20, background: #ff8000 }\nget \"/\" { card.fancy { } }\n";
+        let labels = |line, col| -> Vec<String> {
+            completion(src, &[], line, col)
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|i| i.get("label").and_then(Json::as_str).map(String::from))
+                .collect()
+        };
+        assert!(labels(1, 22).contains(&"padding".to_string()));
+        assert!(!labels(1, 22).contains(&"paginate".to_string()));
+
+        let help = hover(src, 1, 20).to_json_string();
+        assert!(help.contains("padding: "), "{help}");
+
+        let found = colors(src);
+        let first = &found.as_array().unwrap()[0];
+        let red = first.get("color").and_then(|c| c.get("red"));
+        assert_eq!(red, Some(&Json::Number(1.0)));
+        assert!(color_text(1.0, 0.5, 0.0, 1.0)
+            .to_json_string()
+            .contains("#ff8000"));
+
+        // The style is declared in another file.
+        let look = "#define CHILL\n\nstyle card.fancy { bold }\n".to_string();
+        let page = "#define CHILL\nget \"/\" { card.fancy { } }\n";
+        let def = definition(
+            "file:///app.rebecca",
+            page,
+            &[("file:///look.rebecca".into(), look)],
+            1,
+            18,
+        );
+        assert_eq!(
+            def.get("uri").and_then(Json::as_str),
+            Some("file:///look.rebecca")
         );
     }
 }

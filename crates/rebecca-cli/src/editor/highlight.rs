@@ -1,8 +1,13 @@
 //! Syntax colors for Rebecca, line by line, tolerant of half-typed code.
 
+use std::borrow::Cow;
+
 use rebecca_core::chill::interp::{BUILTINS, UI_BUILTINS};
-use rebecca_core::chill::lexer::KEYWORDS;
+use rebecca_core::chill::lexer::{KEYWORDS, SOFT_KEYWORDS};
 use rebecca_core::chill::parser::{FIELD_TYPES, ROUTE_METHODS};
+use rebecca_core::chill::style::color::{Rgb, PALETTE};
+use rebecca_core::chill::style::theme::Theme;
+use rebecca_core::chill::style::{props, STATES};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Style {
@@ -20,11 +25,29 @@ pub enum Style {
     Route,
     Punct,
     Enterprise,
+    /// A color in a style, shown in that very color.
+    Swatch(u8, u8, u8),
+}
+
+/// What carries over from one line to the next.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Carry {
+    /// Inside `/* ... */`.
+    pub comment: bool,
+    /// Inside `"""..."""`.
+    pub text: bool,
 }
 
 impl Style {
-    pub fn ansi(self) -> &'static str {
+    pub fn ansi(self) -> Cow<'static, str> {
+        if let Style::Swatch(r, g, b) = self {
+            // Very dark colors would vanish into the editor's background, so they get a light one.
+            let dark = u32::from(r) * 3 + u32::from(g) * 6 + u32::from(b) < 700;
+            let behind = if dark { "48;2;205;214;244;" } else { "" };
+            return format!("\x1b[1;{behind}38;2;{r};{g};{b}m").into();
+        }
         match self {
+            Style::Swatch(..) => unreachable!(),
             Style::Plain => "\x1b[38;2;205;214;244m",
             Style::Keyword => "\x1b[38;2;203;166;247m",
             Style::Builtin => "\x1b[38;2;137;180;250m",
@@ -40,10 +63,11 @@ impl Style {
             Style::Punct => "\x1b[38;2;147;153;178m",
             Style::Enterprise => "\x1b[38;2;180;190;254m",
         }
+        .into()
     }
 }
 
-const ENTERPRISE: &[&str] = &[
+pub const ENTERPRISE: &[&str] = &[
     "package",
     "public",
     "static",
@@ -87,27 +111,61 @@ pub fn purple_error_ansi(shade_index: u32) -> &'static str {
     }
 }
 
-/// Colors for one line. `in_comment` carries `/* ... */` across lines.
-pub fn line(text: &[char], in_comment: &mut bool) -> Vec<Style> {
+/// The color a word like `purple.light` or a hex code stands for.
+fn swatch(name: &str) -> Option<Style> {
+    let c = match name.strip_prefix('#') {
+        Some(_) => Rgb::hex(name)?,
+        None => Theme::default().paint(name)?.light,
+    };
+    Some(Style::Swatch(c.r as u8, c.g as u8, c.b as u8))
+}
+
+/// Whether nothing but opening a block or a list comes before position `i`.
+fn starts_statement(text: &[char], i: usize) -> bool {
+    text[..i]
+        .iter()
+        .rev()
+        .find(|c| **c != ' ')
+        .is_none_or(|c| "{};>".contains(*c))
+}
+
+/// Colors for one line. `carry` remembers comments and text that go on past the end of it.
+pub fn line(text: &[char], carry: &mut Carry) -> Vec<Style> {
     let mut out = vec![Style::Plain; text.len()];
     let mut i = 0;
     let at = |i: usize| text.get(i).copied().unwrap_or('\0');
     let first_word = text.iter().collect::<String>();
     let trimmed = first_word.trim_start();
-    if !*in_comment && trimmed.starts_with('#') {
+    let directive = [
+        "#define", "#ifndef", "#ifdef", "#endif", "#pragma", "#include", "#undef", "#if",
+    ];
+    if *carry == Carry::default() && directive.iter().any(|d| trimmed.starts_with(d)) {
         out.iter_mut().for_each(|s| *s = Style::Directive);
         return out;
     }
     let mut prev_word = String::new();
+    let quotes = |i: usize| at(i) == '"' && at(i + 1) == '"' && at(i + 2) == '"';
     while i < text.len() {
-        if *in_comment {
+        if carry.text {
+            let start = i;
+            while i < text.len() && !quotes(i) {
+                i += 1;
+            }
+            if i < text.len() {
+                i += 3;
+                carry.text = false;
+            }
+            out[start..i].iter_mut().for_each(|s| *s = Style::Str);
+            continue;
+        }
+        if carry.comment {
             let start = i;
             while i < text.len() && !(at(i) == '*' && at(i + 1) == '/') {
                 i += 1;
             }
             if i < text.len() {
                 i += 2;
-                *in_comment = false;
+                carry.comment = false;
             }
             out[start..i.min(text.len())]
                 .iter_mut()
@@ -120,10 +178,32 @@ pub fn line(text: &[char], in_comment: &mut bool) -> Vec<Style> {
             break;
         }
         if c == '/' && at(i + 1) == '*' {
-            *in_comment = true;
+            carry.comment = true;
             continue;
         }
-        if c == '"' {
+        if quotes(i) {
+            out[i..i + 3].iter_mut().for_each(|s| *s = Style::Str);
+            i += 3;
+            carry.text = true;
+            continue;
+        }
+        if c == '#' {
+            let start = i;
+            i += 1;
+            while at(i).is_ascii_hexdigit() {
+                i += 1;
+            }
+            let code: String = text[start..i].iter().collect();
+            // `# like this` is a comment, and `#ff0000` is a color.
+            let Some(style) = swatch(&code).filter(|_| !at(i).is_alphanumeric()) else {
+                out[start..].iter_mut().for_each(|s| *s = Style::Comment);
+                break;
+            };
+            out[start..i].iter_mut().for_each(|s| *s = style);
+            continue;
+        }
+        if c == '"' || c == '\'' && text[i + 1..].contains(&'\'') {
+            let quote = c;
             let start = i;
             i += 1;
             let mut depth = 0;
@@ -140,7 +220,7 @@ pub fn line(text: &[char], in_comment: &mut bool) -> Vec<Style> {
                         i += 1;
                         continue;
                     }
-                    '"' if depth == 0 => break,
+                    d if d == quote && depth == 0 => break,
                     _ => {}
                 }
                 if i < text.len() {
@@ -183,7 +263,41 @@ pub fn line(text: &[char], in_comment: &mut bool) -> Vec<Style> {
                 .find(|c| **c != ' ')
                 .copied()
                 .unwrap_or('\0');
-            let style = if KEYWORDS.contains(&word.as_str()) {
+            let first = starts_statement(text, start);
+            // `padding: 20` in a style, and `color: purple` right after it.
+            if next_nonspace == ':' && props::find(&word).is_some() {
+                out[start..i].iter_mut().for_each(|s| *s = Style::Builtin);
+                prev_word = word;
+                continue;
+            }
+            if PALETTE.iter().any(|(n, _)| *n == word)
+                && text[..start].contains(&':')
+                && at(start.wrapping_sub(1)) != '.'
+                && next_nonspace != ':'
+            {
+                if at(i) == '.' {
+                    i += 1;
+                    while at(i).is_alphabetic() {
+                        i += 1;
+                    }
+                }
+                let name: String = text[start..i].iter().collect();
+                let style = swatch(&name).or_else(|| swatch(&word));
+                out[start..i]
+                    .iter_mut()
+                    .for_each(|s| *s = style.unwrap_or(Style::Plain));
+                prev_word = word;
+                continue;
+            }
+            let command = first
+                && (next_nonspace == '\0'
+                    || !":=,)]+*/<>?&|".contains(next_nonspace) && next_nonspace != '-');
+            let style = if KEYWORDS.contains(&word.as_str())
+                || SOFT_KEYWORDS.contains(&word.as_str())
+                    && (first || word == "match")
+                    && !":=.,)(".contains(next_nonspace)
+                || next_nonspace == '{' && first && STATES.iter().any(|(n, _)| *n == word)
+            {
                 Style::Keyword
             } else if ROUTE_METHODS.contains(&word.as_str()) && next_nonspace == '"' {
                 Style::Route
@@ -192,10 +306,12 @@ pub fn line(text: &[char], in_comment: &mut bool) -> Vec<Style> {
             {
                 Style::Type
             } else if UI_BUILTINS.contains(&word.as_str())
-                && (next_nonspace == '(' || next_nonspace == '{')
+                && (command || next_nonspace == '(' || next_nonspace == '{')
             {
                 Style::Element
-            } else if BUILTINS.contains(&word.as_str()) && next_nonspace == '(' || word == "auth" {
+            } else if BUILTINS.contains(&word.as_str()) && (command || next_nonspace == '(')
+                || word == "auth"
+            {
                 Style::Builtin
             } else if word.starts_with(|c: char| c.is_ascii_uppercase()) {
                 Style::Type
@@ -226,7 +342,7 @@ mod tests {
     use super::*;
 
     fn styles(s: &str) -> Vec<Style> {
-        line(&s.chars().collect::<Vec<_>>(), &mut false)
+        line(&s.chars().collect::<Vec<_>>(), &mut Carry::default())
     }
 
     #[test]
@@ -243,12 +359,44 @@ mod tests {
 
     #[test]
     fn block_comments_span_lines() {
-        let mut c = false;
+        let mut c = Carry::default();
         line(&"/* start".chars().collect::<Vec<_>>(), &mut c);
-        assert!(c);
+        assert!(c.comment);
         let s = line(&"end */ $x".chars().collect::<Vec<_>>(), &mut c);
-        assert!(!c);
+        assert!(!c.comment);
         assert_eq!(s[0], Style::Comment);
         assert_eq!(s[7], Style::Var);
+    }
+
+    #[test]
+    fn long_text_spans_lines() {
+        let mut c = Carry::default();
+        line(&"$a = \"\"\"".chars().collect::<Vec<_>>(), &mut c);
+        assert!(c.text);
+        let s = line(&"card { }".chars().collect::<Vec<_>>(), &mut c);
+        assert!(s.iter().all(|s| *s == Style::Str));
+        line(&"\"\"\"".chars().collect::<Vec<_>>(), &mut c);
+        assert!(!c.text);
+    }
+
+    #[test]
+    fn calls_without_brackets_and_styles_have_colors() {
+        assert_eq!(styles("card.fancy { }")[0], Style::Element);
+        assert_eq!(styles("  heading \"Hi\"")[2], Style::Element);
+        assert_eq!(styles("redirect \"/\"")[0], Style::Builtin);
+        assert_eq!(styles("$x.text = 1")[3], Style::Plain);
+        assert_eq!(styles("style card {")[0], Style::Keyword);
+        assert_eq!(styles("$style = 1")[1], Style::Var);
+        assert_eq!(styles("'it is'")[2], Style::Str);
+        let s = styles("  color: #ff0000, padding: 20");
+        assert_eq!(s[2], Style::Builtin);
+        assert_eq!(s[9], Style::Swatch(255, 0, 0));
+        assert_eq!(s[18], Style::Builtin);
+        assert_eq!(s[27], Style::Num);
+        assert!(matches!(
+            styles("color: purple.light")[7],
+            Style::Swatch(..)
+        ));
+        assert_eq!(styles("hover { lift: 2 }")[0], Style::Keyword);
     }
 }

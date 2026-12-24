@@ -4,12 +4,15 @@ use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use rebecca_core::chill::assist;
 use rebecca_core::chill::db::Db;
 use rebecca_core::chill::interp::Interp;
 use rebecca_core::chill::parser::parse as parse_chill;
+use rebecca_core::chill::value::{json_string, Value};
 use rebecca_core::chill::web::{format_diagnostic, format_runtime, Source};
 use rebecca_core::{evaluate, parse};
 
+use crate::chill_cmd::with_room;
 use crate::run_compile_ceremony;
 
 pub fn run(args: &[String]) -> ExitCode {
@@ -44,16 +47,41 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 }
 
+const CHILL_HELP: &str = "\
+  Type any Rebecca and press Enter. Values show themselves, and a line with an open bracket
+  waits for the rest.
+
+    2 + 2
+    $names = [\"Ada\", \"Grace\"]
+    $names.map(.upper)
+
+  help card   what a word does and how to write it
+  .clear      forget everything
+  .exit       leave (so does Ctrl-D)
+";
+
 fn run_chill_repl() -> ExitCode {
-    eprintln!("Rebecca Chill REPL — instant, stateful. Type `.exit` to quit, `.clear` to reset.");
+    // Deep recursion needs more room than the main thread has.
+    with_room(chill_session)
+}
+
+fn chill_session() -> ExitCode {
+    eprintln!("Rebecca, chilled. Type `help` for help, `.exit` to leave.");
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     let mut stdout = io::stdout();
     let mut interp = Interp::new(&mut stdout, Arc::new(Db::memory()));
-    let mut line_num = 1usize;
+    // Everything typed so far, so an error can point into any of it.
+    let mut entries: Vec<Source> = Vec::new();
+    let mut entry = String::new();
 
     loop {
-        eprint!("chill:{line_num}> ");
+        let prompt = if entry.is_empty() {
+            "chill> "
+        } else {
+            "   ... "
+        };
+        eprint!("{prompt}");
         let _ = io::stderr().flush();
         let mut line = String::new();
         match reader.read_line(&mut line) {
@@ -63,44 +91,74 @@ fn run_chill_repl() -> ExitCode {
             }
             Ok(_) => {}
             Err(e) => {
-                eprintln!("IOException: {e}");
+                eprintln!("I couldn't read that: {e}");
                 return ExitCode::FAILURE;
             }
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        // An empty line gives up on a bracket that never closes.
+        let gave_up = !entry.is_empty() && line.trim().is_empty();
+        entry.push_str(&line);
+        if !gave_up && assist::is_unfinished(&entry) {
             continue;
         }
-        if matches!(trimmed, ".exit" | ".quit" | ":q") {
-            break;
+        let text = std::mem::take(&mut entry);
+        let text = text.trim();
+        match text {
+            "" => continue,
+            ".exit" | ".quit" | ":q" | "exit" | "quit" => break,
+            ".help" | "help" => {
+                eprint!("{CHILL_HELP}");
+                continue;
+            }
+            ".clear" => {
+                drop(interp);
+                interp = Interp::new(&mut stdout, Arc::new(Db::memory()));
+                entries.clear();
+                eprintln!("Forgotten.");
+                continue;
+            }
+            _ => {}
         }
-        if trimmed == ".clear" {
-            drop(interp);
-            interp = Interp::new(&mut stdout, Arc::new(Db::memory()));
-            eprintln!("Session cleared.");
+        if let Some(word) = text.strip_prefix("help ") {
+            eprint!("{}", crate::chill_cmd::help_with(word));
             continue;
         }
 
-        let parsed = parse_chill(trimmed);
+        let name = format!("input {}", entries.len() + 1);
+        let parsed = parse_chill(text);
         if !parsed.errors.is_empty() {
             for err in &parsed.errors {
-                eprint!("{}", format_diagnostic("<repl>", trimmed, err));
+                eprint!("{}", format_diagnostic(&name, text, err));
             }
             continue;
         }
-        if let Err(err) = interp.run_file("<repl>", &parsed.program) {
-            let files = [Source {
-                path: "<repl>".into(),
-                name: "<repl>".into(),
-                text: trimmed.to_string(),
-                program: vec![],
-                modified: None,
-            }];
-            eprint!("{}", format_runtime(&err, &files));
+        entries.push(Source {
+            path: name.clone().into(),
+            name: name.clone(),
+            text: text.to_string(),
+            program: vec![],
+            modified: None,
+            imported: false,
+        });
+        match interp.run_line(&name, &parsed.program) {
+            Ok(Some(value)) => println!("{}", shown(&value)),
+            Ok(None) => {}
+            Err(err) => eprint!("{}", format_runtime(&err, &entries)),
         }
-        line_num += 1;
     }
     ExitCode::SUCCESS
+}
+
+/// A value the way you'd write it, so `"5"` and `5` look different.
+fn shown(value: &Value) -> String {
+    match value {
+        Value::Str(s) => {
+            let mut out = String::new();
+            json_string(s, &mut out);
+            out
+        }
+        other => other.display(),
+    }
 }
 
 fn run_enterprise_repl(fast: bool, ci_forgive: bool) -> ExitCode {

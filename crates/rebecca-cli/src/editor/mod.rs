@@ -15,14 +15,13 @@ use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rebecca_core::chill::interp::{BUILTINS, UI_BUILTINS};
-use rebecca_core::chill::lexer::KEYWORDS;
+use rebecca_core::chill::assist::{self, Kind, Suggestion};
 
 use term::{Key, MouseEvent, MouseKind};
 use workspace::{
     git_commit, git_diff_lines, git_stage, git_stage_all, git_unstage, same_path, scan_db_lines,
-    scan_git, scan_problems, scan_routes, BottomTab, FileTree, FuzzyFinder, GitInfo, GitStatus,
-    ProblemItem, RouteItem,
+    scan_git, scan_neighbors, scan_problems, scan_routes, BottomTab, FileTree, FuzzyFinder,
+    GitInfo, GitStatus, ProblemItem, RouteItem,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +125,10 @@ struct Editor {
     show_output: bool,
     child: Option<(Child, bool)>,
     completions: Vec<String>,
+    /// What each completion is, in the same order.
+    comp_info: Vec<Suggestion>,
+    /// The app's other files, whose models, functions and styles are offered too.
+    neighbors: Vec<String>,
     comp_index: usize,
     rows: usize,
     cols: usize,
@@ -150,84 +153,38 @@ struct Editor {
     tab_hits: Vec<(usize, usize, usize)>, // (start_col, end_col, buf_idx)
 }
 
-const DOCS: &[(&str, &str)] = &[
-    (
-        "page",
-        "page(\"Title\") { ... } sets the title and holds the page's elements",
-    ),
-    ("heading", "heading(\"Text\") big title"),
-    ("subheading", "subheading(\"Text\") section title"),
-    ("text", "text(\"Paragraph\")"),
-    ("muted", "muted(\"Quiet text\")"),
-    ("card", "card { ... } a bordered box"),
-    ("grid", "grid { ... } responsive columns"),
-    ("row", "row { ... } side by side"),
-    ("hero", "hero(\"Title\", \"Subtitle\") { ... } big intro"),
-    (
-        "button",
-        "button(\"Label\", \"/path\", \"ghost\"|\"danger\")",
-    ),
-    ("link", "link(\"Label\", \"/path\")"),
-    (
-        "form",
-        "form(\"/path\") { field(...) submit(...) } or form(Model, \"/path\", $record)",
-    ),
-    (
-        "field",
-        "field(\"name\", \"Label\", \"email\"|\"password\"|\"number\", $value)",
-    ),
-    ("table", "table($records, [\"col\", ...])"),
-    (
-        "badge",
-        "badge(\"Text\", \"success\"|\"danger\"|\"warning\")",
-    ),
-    (
-        "alert",
-        "alert(\"Text\", \"success\"|\"danger\"|\"warning\")",
-    ),
-    ("stat", "stat(\"Label\", $value)"),
-    ("empty", "empty(\"Nothing here yet\")"),
-    (
-        "redirect",
-        "redirect(\"/path\", \"Optional flash message\") ends the handler",
-    ),
-    (
-        "require_login",
-        "require_login() sends visitors to /login, returns the user",
-    ),
-    (
-        "current_user",
-        "current_user() the logged-in user record, or null",
-    ),
-    (
-        "auth",
-        "auth turns on /signup, /login, /logout and a User model",
-    ),
-    ("app", "app({ name: \"My App\", color: \"purple\" })"),
-    ("nav", "nav(\"Label\", \"/path\") adds a top-bar link"),
-    (
-        "debug",
-        "debug($x) prints $x to the log and shows it on the page in dev",
-    ),
-    ("print", "print(...) writes to the output"),
-    ("json", "json($value) responds with JSON"),
-    ("not_found", "not_found() responds with the 404 page"),
-    ("map", "$list.map(fn($x) { return ... })"),
-    ("filter", "$list.filter(fn($x) { return ... })"),
-    ("sort_by", "$list.sort_by(\"field\", \"desc\")"),
-    ("ago", "ago($time) like \"3 hours ago\""),
-    ("date", "date($time, \"%B %e, %Y\")"),
-    ("money", "money(12.5) gives \"$12.50\""),
-    ("truncate", "truncate($text, 120)"),
-    ("plural", "plural($n, \"post\") gives \"3 posts\""),
-    (
-        "model",
-        "model Post { title: text required, body: longtext }",
-    ),
-];
-
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+/// Completions for a file that isn't in on the secret.
+fn enterprise_words(typed: &str) -> Vec<Suggestion> {
+    const STDLIB: &[&str] = &[
+        "IO_PrintLineEx",
+        "str_len",
+        "str_char_at",
+        "arrayLength",
+        "array_push",
+        "Object_New",
+        "JSON_StringifyFactory",
+        "TypeScript_AssertNominalNumber",
+        "AbstractSingletonBean",
+        "EverythingException",
+        "unless",
+        "while",
+        "return",
+    ];
+    highlight::ENTERPRISE
+        .iter()
+        .chain(STDLIB)
+        .filter(|w| w.starts_with(typed) && **w != typed)
+        .map(|w| Suggestion {
+            label: w.to_string(),
+            insert: w.to_string(),
+            kind: Kind::Keyword,
+            detail: String::new(),
+        })
+        .collect()
 }
 
 fn indent_of(line: &[char]) -> usize {
@@ -335,6 +292,8 @@ impl Editor {
             show_output: false,
             child: None,
             completions: Vec::new(),
+            comp_info: Vec::new(),
+            neighbors: Vec::new(),
             comp_index: 0,
             rows,
             cols,
@@ -618,6 +577,7 @@ impl Editor {
         self.routes = scan_routes(&self.tree.root);
         self.db_lines = scan_db_lines(&self.tree.root);
         self.git = scan_git(&self.tree.root);
+        self.neighbors = scan_neighbors(&self.tree.root, self.path.as_deref());
     }
 
     fn switch_bottom_tab(&mut self, tab: BottomTab) {
@@ -1186,75 +1146,44 @@ impl Editor {
 
     fn update_completions(&mut self) {
         self.completions.clear();
+        self.comp_info.clear();
         self.comp_index = 0;
-        let (_, word) = self.word_before_cursor();
-        if word.chars().filter(|c| *c != '$').count() < 2 {
+        let (start, word) = self.word_before_cursor();
+        let text = self.text();
+        let after_dot = start > 0 && self.line()[start - 1] == '.';
+        let enough = if after_dot || assist::in_look(&text, self.cy, self.cx) {
+            1
+        } else {
+            2
+        };
+        if word.chars().filter(|c| *c != '$').count() < enough {
             return;
         }
-        let mut pool: Vec<String> = Vec::new();
-        if word.starts_with('$') {
-            for l in &self.lines {
-                let s: String = l.iter().collect();
-                for part in s.split('$').skip(1) {
-                    let name: String = part.chars().take_while(|c| is_word(*c)).collect();
-                    if !name.is_empty() {
-                        pool.push(format!("${name}"));
-                    }
-                }
-            }
-            pool.extend(["$form", "$params", "$query", "$id"].map(String::from));
-        } else if self.line()[..self.cx - word.chars().count()].last() == Some(&'.') {
-            // After a dot: model queries and methods (any built-in works as a method).
-            pool.extend(
-                [
-                    "all", "latest", "count", "first", "last", "find", "find_by", "where",
-                    "create", "update", "delete", "length",
-                ]
-                .map(String::from),
-            );
-            pool.extend(
-                BUILTINS
-                    .iter()
-                    .filter(|b| b.chars().all(|c| c.is_lowercase() || c == '_'))
-                    .map(|s| s.to_string()),
-            );
+        let enterprise = text.trim_start().starts_with("#ifndef");
+        let mut found = if enterprise && !word.starts_with('$') {
+            enterprise_words(&word)
         } else {
-            pool.extend(KEYWORDS.iter().map(|s| s.to_string()));
-            pool.extend(
-                BUILTINS
-                    .iter()
-                    .filter(|b| b.chars().all(|c| c.is_lowercase() || c == '_'))
-                    .map(|s| s.to_string()),
-            );
-            pool.extend(UI_BUILTINS.iter().map(|s| s.to_string()));
-            pool.extend(snippets::SNIPPETS.iter().map(|(k, _, _)| k.to_string()));
-            for l in &self.lines {
-                let s: String = l.iter().collect();
-                if let Some(rest) = s.trim_start().strip_prefix("model ") {
-                    pool.push(rest.chars().take_while(|c| is_word(*c)).collect());
-                }
-            }
-        }
-        pool.sort();
-        pool.dedup();
-        self.completions = pool
-            .into_iter()
-            .filter(|c| c.starts_with(&word) && *c != word)
-            .take(8)
-            .collect();
+            assist::suggest(&text, &self.neighbors, self.cy, self.cx)
+        };
+        // The closest to what's typed: shorter names first, in the order they were offered.
+        found.sort_by_key(|s| s.label.len().saturating_sub(word.len()).min(6));
+        found.truncate(8);
+        self.completions = found.iter().map(|s| s.label.clone()).collect();
+        self.comp_info = found;
     }
 
     fn accept_completion(&mut self) {
-        let Some(pick) = self.completions.get(self.comp_index).cloned() else {
+        let Some(pick) = self.comp_info.get(self.comp_index).cloned() else {
             return;
         };
         let (a, _) = self.word_before_cursor();
         let (y, x) = (self.cy, self.cx);
+        let after_dot = a > 0 && self.lines[y][a - 1] == '.';
         self.lines[y].drain(a..x);
         self.cx = a;
-        self.insert_str(&pick);
+        self.insert_str(&pick.insert);
         self.completions.clear();
-        if snippets::find(&pick).is_some() {
+        if snippets::find(&pick.label).is_some() && !after_dot {
             self.expand_snippet();
         }
     }
@@ -1264,6 +1193,10 @@ impl Editor {
         let Some(body) = snippets::find(&word) else {
             return false;
         };
+        // `text` is a color in a style, not the start of a paragraph.
+        if assist::in_look(&self.text(), self.cy, self.cx) {
+            return false;
+        }
         let indent = indent_of(self.line());
         let (y, x) = (self.cy, self.cx);
         self.lines[y].drain(a..x);
@@ -2824,13 +2757,10 @@ impl Editor {
                 }
             }
             Key::Char('K') => {
-                let word: String = self
-                    .text_object('w', true)
-                    .map(|(a, b)| self.line()[a.1..b.1].iter().collect())
-                    .unwrap_or_default();
-                match DOCS.iter().find(|(k, _)| *k == word) {
-                    Some((_, d)) => self.say(*d, Tone::Info),
-                    None => self.say(format!("No help for `{word}`."), Tone::Info),
+                let help = assist::hover(&self.text(), self.cy, self.cx);
+                match help.first() {
+                    Some((usage, about)) => self.say(format!("{usage}   {about}"), Tone::Info),
+                    None => self.say("No help for this one.", Tone::Info),
                 }
             }
             Key::Ctrl('d') | Key::PageDown => {
@@ -3561,9 +3491,9 @@ impl Editor {
         self.draw_tab_bar(&mut out);
 
         let bg = "\x1b[48;2;30;30;46m";
-        let mut in_comment = false;
+        let mut carry = highlight::Carry::default();
         for l in &self.lines[..self.top.min(self.lines.len())] {
-            highlight::line(l, &mut in_comment);
+            highlight::line(l, &mut carry);
         }
         let selection =
             matches!(self.mode, Mode::Visual | Mode::VisualLine).then(|| self.visual_range());
@@ -3583,7 +3513,7 @@ impl Editor {
                 continue;
             }
             let line = &self.lines[y];
-            let styles = highlight::line(line, &mut in_comment);
+            let styles = highlight::line(line, &mut carry);
             let diag = self.diags.iter().find(|d| d.line == y);
             let marker = match diag {
                 Some(d) if d.runtime => "\x1b[38;2;250;179;135m▲",
@@ -3645,7 +3575,7 @@ impl Editor {
                     if let Some(shade) = purple {
                         out.push_str(highlight::purple_error_ansi(shade));
                     } else {
-                        out.push_str(styles[x].ansi());
+                        out.push_str(&styles[x].ansi());
                     }
                     if under {
                         out.push_str("\x1b[4:3m\x1b[58;2;243;139;168m");
@@ -3773,7 +3703,14 @@ impl Editor {
         // Completion popup
         if self.mode == Mode::Insert && !self.completions.is_empty() {
             let (a, _) = self.word_before_cursor();
-            let sy = self.cy - self.top + 3; // +1 tab bar +1 below cursor
+            // Below the cursor (+1 tab bar, +1 next row), or above it near the bottom.
+            let line = self.cy - self.top + 2;
+            let count = self.completions.len();
+            let sy = if line + count > rows + 1 && line > count + 1 {
+                line - count
+            } else {
+                line + 1
+            };
             let sx = tw + gutter + a.saturating_sub(self.left) + 1;
             let w = self
                 .completions
@@ -3787,23 +3724,22 @@ impl Editor {
                 if row > rows + 1 {
                     break;
                 }
-                let kind = if snippets::find(c).is_some() {
-                    "snip"
-                } else if UI_BUILTINS.contains(&c.as_str()) {
-                    "elem"
-                } else if KEYWORDS.contains(&c.as_str()) {
-                    "kw"
-                } else if c.starts_with('$') {
-                    "var"
-                } else {
-                    "fn"
+                let kind = match self.comp_info.get(i).map(|s| s.kind) {
+                    Some(Kind::Variable) => "var",
+                    Some(Kind::Function) => "fn",
+                    Some(Kind::Element) => "elem",
+                    Some(Kind::Model) => "model",
+                    Some(Kind::Field) => "field",
+                    Some(Kind::Style) => "style",
+                    Some(Kind::Color) => "color",
+                    Some(Kind::Keyword) | None => "word",
                 };
                 let sel = if i == self.comp_index {
                     "\x1b[48;2;69;71;110m"
                 } else {
                     "\x1b[48;2;49;50;68m"
                 };
-                out.push_str(&format!("\x1b[{row};{sx}H{sel}\x1b[38;2;205;214;244m {c:<cw$}\x1b[38;2;108;112;134m{kind:>4} \x1b[0m", cw = w - 7));
+                out.push_str(&format!("\x1b[{row};{sx}H{sel}\x1b[38;2;205;214;244m {c:<cw$}\x1b[38;2;108;112;134m{kind:>5} \x1b[0m", cw = w - 7));
             }
         }
         // Floating fuzzy file finder modal
@@ -3978,6 +3914,26 @@ mod tests {
         assert_eq!(e.completions, vec!["$count".to_string()]);
         keys(&mut e, "\t");
         assert_eq!(text(&e), "$count = 1\n$count");
+    }
+
+    #[test]
+    fn styles_get_their_own_completions() {
+        let mut e = ed("");
+        keys(&mut e, "istyle card {\npad\t20");
+        assert_eq!(text(&e), "style card {\n  padding: 20\n}");
+        let mut e = ed("");
+        keys(&mut e, "istyle card {\nhov");
+        assert_eq!(e.completions, vec!["hover".to_string()]);
+        // A word that's also a snippet stays a word in here.
+        let mut e = ed("");
+        keys(&mut e, "istyle card {\ncolor: text\t");
+        assert!(text(&e).starts_with("style card {\n  color: text"));
+        let mut e = ed("card { }");
+        keys(&mut e, "K");
+        assert!(e.msg.0.starts_with("card { ... }"));
+        let mut e = ed("#ifndef A_H");
+        keys(&mut e, "oextend");
+        assert_eq!(e.completions, vec!["extends".to_string()]);
     }
 
     #[test]

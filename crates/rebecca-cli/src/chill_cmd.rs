@@ -1,16 +1,20 @@
-//! The commands people in the know use: `rebecca new`, `generate`, `serve`, `routes`, `db`, `edit`, `chill`.
+//! The commands people in the know use: `rebecca new`, `generate`, `eject`, `serve`, `test`,
+//! `styles`, `format`, `routes`, `db`, `edit` and `chill`.
 
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use rebecca_core::chill::assist;
 use rebecca_core::chill::ast::Stmt;
 use rebecca_core::chill::db::Db;
-use rebecca_core::chill::interp::Interp;
+use rebecca_core::chill::docs;
+use rebecca_core::chill::interp::{closest, Interp};
 use rebecca_core::chill::parser::parse;
 use rebecca_core::chill::web::{
-    bind_available, format_diagnostic, format_runtime, serve_listener, App, Source,
+    app_files, bind_available, format_diagnostic, format_runtime, run_tests, serve_listener, App,
+    Source, STACK,
 };
 
 use crate::scaffold;
@@ -44,10 +48,16 @@ fn made(files: &[String]) -> ExitCode {
 /// Returns `None` for commands that aren't chill commands, so the enterprise CLI handles them.
 pub fn dispatch(cmd: &str, rest: &[String]) -> Option<ExitCode> {
     Some(match cmd {
-        "chill" => {
-            print!("{GUIDE}");
-            ExitCode::SUCCESS
-        }
+        "chill" => match rest.first() {
+            None => {
+                print!("{GUIDE}");
+                ExitCode::SUCCESS
+            }
+            Some(word) => {
+                print!("{}", help_with(word));
+                ExitCode::SUCCESS
+            }
+        },
         "new" => match rest.first() {
             None => fail("Name your app: rebecca new my-app"),
             Some(name) => match scaffold::new_app(name) {
@@ -63,6 +73,22 @@ pub fn dispatch(cmd: &str, rest: &[String]) -> Option<ExitCode> {
             },
         },
         "generate" | "g" => generate(rest),
+        "eject" => match rest.first() {
+            None => fail("Name the model: rebecca eject Post"),
+            Some(name) => match scaffold::eject(Path::new("."), name) {
+                Ok(files) => made(&files),
+                Err(e) => fail(e),
+            },
+        },
+        "test" | "t" => test(rest),
+        "format" | "fmt" => format_files(rest),
+        "styles" | "style" => {
+            print!(
+                "{}",
+                crate::styles::reference(rest.first().map(String::as_str))
+            );
+            ExitCode::SUCCESS
+        }
         "serve" | "s" | "server" => {
             let mut port = 3000u16;
             let mut explicit_port = false;
@@ -126,6 +152,117 @@ pub fn dispatch(cmd: &str, rest: &[String]) -> Option<ExitCode> {
         "edit" | "e" => crate::editor::run(rest.first().map(PathBuf::from)),
         _ => return None,
     })
+}
+
+/// What a word does and how to write it: `rebecca chill card`, or `help card` in the REPL.
+pub fn help_with(word: &str) -> String {
+    let word = word.trim().trim_end_matches("()");
+    let found = docs::about(word);
+    if found.is_empty() {
+        let names = docs::names();
+        let hint = closest(word, names.iter().copied())
+            .map_or(String::new(), |n| format!(" Did you mean `{n}`?"));
+        return format!("  There's nothing called `{word}`.{hint}\n");
+    }
+    found
+        .iter()
+        .map(|(usage, about)| format!("  {}\n      {about}\n", bold(usage)))
+        .collect()
+}
+
+fn bold(text: &str) -> String {
+    if io::stdout().is_terminal() {
+        format!("\x1b[1m{text}\x1b[0m")
+    } else {
+        text.to_string()
+    }
+}
+
+/// `rebecca test [app] [part of a name]`
+fn test(rest: &[String]) -> ExitCode {
+    let (root, only) = match rest.first() {
+        Some(p) if Path::new(p).exists() => (PathBuf::from(p), rest.get(1)),
+        first => (PathBuf::from("."), first),
+    };
+    let only = only.cloned().unwrap_or_default();
+    let started = std::time::Instant::now();
+    let results = match with_room(move || run_tests(&root, &only)) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{e}");
+            return fail("The app didn't start, so nothing was tested.");
+        }
+    };
+    if results.is_empty() {
+        eprintln!("No tests yet. Add one to any file:\n\n  test \"the home page works\" {{\n    expect visit(\"/\").status == 200\n  }}\n");
+        return ExitCode::SUCCESS;
+    }
+    for r in &results {
+        let mark = match r.error {
+            None => paint("32", "✓"),
+            Some(_) => paint("31;1", "✗"),
+        };
+        eprintln!("  {mark} {}  {}", r.name, paint("2", &r.place));
+        for line in r.output.lines() {
+            eprintln!("      {line}");
+        }
+    }
+    let failed: Vec<_> = results.iter().filter(|r| r.error.is_some()).collect();
+    for r in &failed {
+        eprintln!("\n{}", paint("1", &r.name));
+        eprint!("{}", r.error.as_deref().unwrap_or_default());
+    }
+    let passed = results.len() - failed.len();
+    eprintln!(
+        "\n  {passed} passed, {} failed {}\n",
+        failed.len(),
+        paint("2", &format!("({}ms)", started.elapsed().as_millis()))
+    );
+    if failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// `rebecca format [file or app]`: tidy the indentation of chill files.
+fn format_files(rest: &[String]) -> ExitCode {
+    let target = rest.first().map_or(".", String::as_str);
+    let files = app_files(Path::new(target));
+    if files.is_empty() {
+        return fail(format!("There are no .rebecca files in {target}."));
+    }
+    let mut changed = Vec::new();
+    for file in files {
+        let text = match std::fs::read_to_string(&file) {
+            Ok(t) => t,
+            Err(e) => return fail(format!("{}: {e}", file.display())),
+        };
+        let neat = assist::tidy(&text);
+        if !rebecca_core::chill::is_chill(&text) || neat == text {
+            continue;
+        }
+        if let Err(e) = std::fs::write(&file, neat) {
+            return fail(format!("{}: {e}", file.display()));
+        }
+        changed.push(format!("{} (tidied)", file.display()));
+    }
+    if changed.is_empty() {
+        eprintln!("  Already tidy.");
+    }
+    made(&changed)
+}
+
+/// Run on a thread with enough stack for deeply nested function calls.
+pub fn with_room<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let thread = std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(f)
+        .expect("can start a thread");
+    match thread.join() {
+        Ok(v) => v,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 fn generate(rest: &[String]) -> ExitCode {
@@ -223,7 +360,10 @@ fn start(target: &Path, port: u16, explicit_port: bool, dev: bool) -> ExitCode {
     if dev {
         eprintln!(
             "  {}\n",
-            paint("2", "Edits reload on the next request. Ctrl+C to stop.")
+            paint(
+                "2",
+                "Save a file and the page updates itself. Ctrl+C to stop."
+            )
         );
     }
     match serve_listener(app, listener) {
@@ -250,23 +390,30 @@ pub fn run_file(cmd: &str, path: &Path, source: &str) -> ExitCode {
         eprintln!("{} {name} looks good.", paint("32;1", "ok"));
         return ExitCode::SUCCESS;
     }
-    if parsed.program.iter().any(|s| matches!(s, Stmt::Route(_))) {
+    if parsed
+        .program
+        .iter()
+        .any(|s| matches!(s, Stmt::Route(_) | Stmt::Resource(..)))
+    {
         return start(path, 3000, false, true);
     }
-    let mut out = io::stdout();
-    let mut it = Interp::new(&mut out, Arc::new(Db::memory()));
-    match it.run_file(&name, &parsed.program) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            let files = [Source {
-                path: path.to_path_buf(),
-                name: name.clone(),
-                text: source.to_string(),
-                program: vec![],
-                modified: None,
-            }];
-            eprint!("{}", format_runtime(&e, &files));
-            ExitCode::FAILURE
+    let file = Source {
+        path: path.to_path_buf(),
+        name,
+        text: source.to_string(),
+        program: parsed.program,
+        modified: None,
+        imported: false,
+    };
+    with_room(move || {
+        let mut out = io::stdout();
+        let mut it = Interp::new(&mut out, Arc::new(Db::memory()));
+        match it.run_file(&file.name, &file.program) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprint!("{}", format_runtime(&e, &[file]));
+                ExitCode::FAILURE
+            }
         }
-    }
+    })
 }

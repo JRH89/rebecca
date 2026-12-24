@@ -1,0 +1,46 @@
+#define CHILL
+
+theme paper {
+  color: #b4491b
+  heading_font: serif
+  font: sans
+  radius: 16
+  colors { crust: #d98a3d, plum: #7b3b5e }
+}
+
+style hero.sunrise {
+  background: gradient(crust.dark, #b4491b, plum)
+  padding_y: 96
+  shadow: big
+  animate: fade_in 0.8s
+
+  heading { max_width: 640 }
+  button { background: white, color: ink, border: none }
+  button.ghost { background: clear, color: white, border: 2 white }
+  phone { padding_y: 48 }
+}
+
+style card.bake {
+  hover {
+    lift: 6
+    shadow: big
+  }
+  subheading { font: serif, text_size: 22 }
+}
+
+style badge.kind { background: crust.soft, uppercase, letter_spacing: 1, text_size: 11 }
+
+style pill {
+  padding: 6 16
+  radius: round
+  border: 1 line
+  color: text
+  underline: no
+  hover { background: crust.soft }
+}
+
+style step {
+  stat { background: clear, border: none, padding: 0, shadow: none }
+}
+
+style ticket { border_left: 5 crust, padding: 16 }

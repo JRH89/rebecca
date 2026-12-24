@@ -1,18 +1,21 @@
 //! The built-in web server: routing, sessions, CSRF protection, login pages and error pages.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use super::ast::Block;
+use super::ast::{Block, Stmt};
 use super::crypto::{constant_time_eq, hex, sha256, token, verify_password};
 use super::db::{row_get, Data, Db};
 use super::interp::{Interp, Response, RuntimeError, UploadedFile, WebCtx};
+use super::looks::Look;
 use super::parser::{parse, Diagnostic};
+use super::style::{stylesheet, theme::Theme};
+use super::testing::Reply;
 use super::ui::{document, escape, Node, Shell};
 use super::value::Value;
 
@@ -20,6 +23,11 @@ const MAX_HEADER: usize = 16 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_CONNECTIONS: usize = 128;
 const SESSION_DAYS: f64 = 30.0;
+/// Room for deeply nested function calls. It's only reserved, not used, until it's needed.
+pub const STACK: usize = 256 * 1024 * 1024;
+
+/// Where pages ask whether the app's files have changed. Only answered while developing.
+const LIVE: &str = "/__rebecca/live";
 
 pub fn url_encode(s: &str) -> String {
     let mut out = String::new();
@@ -163,6 +171,8 @@ pub struct Source {
     pub text: String,
     pub program: Block,
     pub modified: Option<SystemTime>,
+    /// Not one of the app's own files: another file asked for it with `import`.
+    pub imported: bool,
 }
 
 #[derive(Clone)]
@@ -180,6 +190,8 @@ pub struct App {
     files: RwLock<Arc<Vec<Source>>>,
     db: Arc<Db>,
     sessions: Mutex<HashMap<String, Session>>,
+    /// The app's styles, compiled on first use and again after an edit.
+    look: Mutex<Option<Arc<Look>>>,
     pub dev: bool,
 }
 
@@ -212,24 +224,27 @@ pub struct HttpResponse {
     pub content_type: &'static str,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Allows the live reload script on this one page, while developing.
+    nonce: Option<String>,
 }
 
 impl HttpResponse {
-    fn html(status: u16, body: String) -> Self {
+    fn new(status: u16, content_type: &'static str, body: impl Into<Vec<u8>>) -> Self {
         HttpResponse {
             status,
-            content_type: "text/html; charset=utf-8",
+            content_type,
             headers: vec![],
-            body: body.into_bytes(),
+            body: body.into(),
+            nonce: None,
         }
     }
+    fn html(status: u16, body: String) -> Self {
+        Self::new(status, "text/html; charset=utf-8", body)
+    }
     fn redirect(to: &str) -> Self {
-        HttpResponse {
-            status: 303,
-            content_type: "text/plain; charset=utf-8",
-            headers: vec![("Location".into(), to.into())],
-            body: vec![],
-        }
+        let mut r = Self::new(303, "text/plain; charset=utf-8", vec![]);
+        r.headers.push(("Location".into(), to.into()));
+        r
     }
 }
 
@@ -264,17 +279,25 @@ pub enum LoadError {
 }
 
 pub fn load_sources(paths: &[PathBuf], root: &Path) -> Result<Vec<Source>, LoadError> {
-    let mut out = Vec::new();
+    let mut out: Vec<Source> = Vec::new();
     let mut errors = Vec::new();
-    for path in paths {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| LoadError::Io(format!("{}: {e}", path.display())))?;
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut known: HashSet<PathBuf> = paths.iter().map(|p| real(p)).collect();
+    let mut waiting: VecDeque<(PathBuf, bool)> = paths.iter().map(|p| (p.clone(), false)).collect();
+    while let Some((path, imported)) = waiting.pop_front() {
+        let path = &path;
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            // The `import` line itself explains this one when it runs.
+            Err(_) if imported => continue,
+            Err(e) => return Err(LoadError::Io(format!("{}: {e}", path.display()))),
+        };
         let name = path
             .strip_prefix(root)
             .unwrap_or(path)
             .display()
             .to_string();
-        if !super::is_chill(&text) {
+        if !imported && !super::is_chill(&text) {
             errors.push((
                 name.clone(),
                 text.clone(),
@@ -290,6 +313,14 @@ pub fn load_sources(paths: &[PathBuf], root: &Path) -> Result<Vec<Source>, LoadE
         for e in parsed.errors {
             errors.push((name.clone(), text.clone(), e));
         }
+        for s in &parsed.program {
+            if let Stmt::Import(rel, _) = s {
+                let target = path.parent().unwrap_or(Path::new("")).join(rel);
+                if known.insert(real(&target)) {
+                    waiting.push_back((target, true));
+                }
+            }
+        }
         let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
         out.push(Source {
             path: path.clone(),
@@ -297,6 +328,7 @@ pub fn load_sources(paths: &[PathBuf], root: &Path) -> Result<Vec<Source>, LoadE
             text,
             program: parsed.program,
             modified,
+            imported,
         });
     }
     if errors.is_empty() {
@@ -331,6 +363,27 @@ pub fn snippet(text: &str, line: u32, col: u32, len: u32) -> String {
 
 impl App {
     pub fn open(root: &Path, dev: bool) -> Result<App, String> {
+        let app = App::load(root, dev, |path| {
+            Db::open(path)
+                .map_err(|e| format!("Couldn't open the database at {}: {e}", path.display()))
+        })?;
+        app.start(&mut std::io::stdout())?;
+        Ok(app)
+    }
+
+    /// Load an app with an empty database in memory, so tests can't touch real data.
+    pub fn open_for_tests(root: &Path) -> Result<App, String> {
+        let app = App::load(root, true, |_| Ok(Db::memory()))?;
+        app.start(&mut std::io::sink())?;
+        Ok(app)
+    }
+
+    /// Read and parse every file, without running anything yet.
+    fn load(
+        root: &Path,
+        dev: bool,
+        open_db: impl Fn(&Path) -> Result<Db, String>,
+    ) -> Result<App, String> {
         let files = app_files(root);
         if files.is_empty() {
             return Err(format!(
@@ -367,26 +420,30 @@ impl App {
         } else {
             "app.log".into()
         };
-        let db_path = dir.join("db").join(db_name);
-        let db = Db::open(&db_path)
-            .map_err(|e| format!("Couldn't open the database at {}: {e}", db_path.display()))?;
-        let app = App {
+        let db = open_db(&dir.join("db").join(db_name))?;
+        Ok(App {
             root: root.to_path_buf(),
             dir,
             files: RwLock::new(Arc::new(sources)),
             db: Arc::new(db),
             sessions: Mutex::new(HashMap::new()),
+            look: Mutex::new(None),
             dev,
-        };
-        // Top-level code runs once, at startup.
-        let files = app.files();
-        let mut out = std::io::stdout();
-        let mut it = Interp::new(&mut out, app.db.clone());
-        for f in files.iter() {
+        })
+    }
+
+    /// Run the app's top-level code, once, and check its declarations.
+    fn start(&self, out: &mut dyn Write) -> Result<(), String> {
+        let files = self.files();
+        let mut it = Interp::new(out, self.db.clone());
+        it.root = self.dir.clone();
+        for f in files.iter().filter(|f| !f.imported) {
             it.run_file(&f.name, &f.program)
                 .map_err(|e| format_runtime(&e, &files))?;
         }
-        Ok(app)
+        self.interp(&mut std::io::sink())
+            .map_err(|e| format_runtime(&e, &files))?;
+        Ok(())
     }
 
     fn files(&self) -> Arc<Vec<Source>> {
@@ -401,16 +458,18 @@ impl App {
     fn reload(&self) -> Result<(), String> {
         let current = self.files();
         let paths = app_files(&self.root);
-        let changed = paths.len() != current.len()
-            || paths.iter().zip(current.iter()).any(|(p, s)| {
-                *p != s.path || std::fs::metadata(p).and_then(|m| m.modified()).ok() != s.modified
-            });
+        let own = current.iter().filter(|s| !s.imported).map(|s| &s.path);
+        let changed = !own.eq(paths.iter())
+            || current
+                .iter()
+                .any(|s| std::fs::metadata(&s.path).and_then(|m| m.modified()).ok() != s.modified);
         if !changed {
             return Ok(());
         }
         match load_sources(&paths, &self.dir) {
             Ok(s) => {
                 *self.files.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(s);
+                *self.look.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 eprintln!("\x1b[36m↻ reloaded\x1b[0m");
                 Ok(())
             }
@@ -430,11 +489,15 @@ impl App {
         let files = self.files();
         let mut it = Interp::new(out, self.db.clone());
         it.dev = self.dev;
+        it.root = self.dir.clone();
         it.declarations_only = true;
-        for f in files.iter() {
+        let look = || self.look.lock().unwrap_or_else(|e| e.into_inner());
+        it.looks.ready = look().clone();
+        for f in files.iter().filter(|f| !f.imported) {
             it.run_file(&f.name, &f.program)?;
         }
-        it.finish_setup();
+        it.finish_setup()?;
+        *look() = it.looks.ready.clone();
         Ok((it, files))
     }
 
@@ -540,7 +603,55 @@ impl App {
         }
     }
 
+    /// Something that changes whenever the app's files do, or the server restarts.
+    fn stamp(&self) -> String {
+        static STARTED: OnceLock<String> = OnceLock::new();
+        let mut all = STARTED.get_or_init(token).clone();
+        let files = self.files();
+        let imported = files.iter().filter(|f| f.imported).map(|f| f.path.clone());
+        for p in app_files(&self.root).into_iter().chain(imported) {
+            let modified = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+            all.push_str(&format!("{}{modified:?}", p.display()));
+        }
+        hex(&sha256(all.as_bytes()))[..16].to_string()
+    }
+
+    /// Wait until the files change, or long enough that the page should ask again.
+    fn live(&self, req: &Request) -> HttpResponse {
+        let known = req.query.iter().find(|(k, _)| k == "v").map(|(_, v)| v);
+        let started = Instant::now();
+        loop {
+            let now = self.stamp();
+            if known != Some(&now) || started.elapsed() > Duration::from_secs(15) {
+                let mut r = HttpResponse::new(200, "text/plain; charset=utf-8", now);
+                r.headers.push(("Cache-Control".into(), "no-store".into()));
+                return r;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+
+    /// While developing, pages reload themselves when a file is saved. This is the only script
+    /// Rebecca ever sends, and it's never sent when the app is live.
+    fn add_live_reload(&self, req: &Request, resp: &mut HttpResponse) {
+        let page = resp.content_type.starts_with("text/html") && req.method == "GET";
+        // Tests and other direct callers don't come through a socket, and have nothing to reload.
+        if !self.dev || !page || resp.body.is_empty() {
+            return;
+        }
+        let nonce = token();
+        let script = format!(
+            "<script nonce=\"{nonce}\">(async()=>{{const v=\"{}\";for(;;){{if(document.hidden)await new Promise(r=>document.addEventListener(\"visibilitychange\",r,{{once:true}}));try{{const t=await(await fetch(\"{LIVE}?v=\"+v)).text();if(t!==v)return location.reload()}}catch{{await new Promise(r=>setTimeout(r,700))}}}}}})()</script>",
+            self.stamp()
+        );
+        resp.body.extend_from_slice(script.as_bytes());
+        resp.nonce = Some(nonce);
+    }
+
     pub fn handle(&self, req: &Request) -> HttpResponse {
+        if self.dev && req.path == LIVE {
+            return self.live(req);
+        }
         if self.dev {
             if let Err(html) = self.reload() {
                 return HttpResponse::html(500, error_document("Your code has a problem", &html));
@@ -564,12 +675,11 @@ impl App {
                     }
                 })
                 .unwrap_or_else(|_| "#7c3aed".to_string());
-            return HttpResponse {
-                status: 200,
-                content_type: "image/svg+xml",
-                headers: vec![("Cache-Control".into(), "public, max-age=86400".into())],
-                body: super::ui::favicon_svg(&accent).into_bytes(),
-            };
+            let icon = super::ui::favicon_svg(&accent);
+            let mut r = HttpResponse::new(200, "image/svg+xml", icon);
+            r.headers
+                .push(("Cache-Control".into(), "public, max-age=86400".into()));
+            return r;
         }
         let (tok, session, is_new) = self.session(req);
         let mut resp = self.dispatch(req, &tok, &session);
@@ -611,12 +721,10 @@ impl App {
             "pdf" => "application/pdf",
             _ => "application/octet-stream",
         };
-        HttpResponse {
-            status: 200,
-            content_type,
-            headers: vec![("Cache-Control".into(), "public, max-age=3600".into())],
-            body,
-        }
+        let mut r = HttpResponse::new(200, content_type, body);
+        r.headers
+            .push(("Cache-Control".into(), "public, max-age=3600".into()));
+        r
     }
 
     fn dispatch(&self, req: &Request, tok: &str, session: &Session) -> HttpResponse {
@@ -740,7 +848,12 @@ impl App {
             req.method.to_lowercase()
         };
         let mut params = req.query.clone();
-        params.extend(form.iter().filter(|(k, _)| !k.starts_with('_')).cloned());
+        params.extend(
+            form.iter()
+                .filter(|(k, _)| !k.starts_with('_'))
+                .filter(|(k, _)| !req.query.iter().any(|(q, _)| q == k))
+                .cloned(),
+        );
         it.web = Some(WebCtx {
             method: method.to_uppercase(),
             path: req.path.clone(),
@@ -835,26 +948,23 @@ impl App {
                 auth: it.config.auth,
                 csrf: &csrf,
                 flash: web.flash_in.as_deref(),
+                css: &it.look().css,
+                look: &it.page_look,
+                bare: it.config.bare,
+                footer: it.config.footer.as_deref(),
                 body: &nodes,
             });
             HttpResponse::html(status, html)
         };
         match web.response.clone() {
             Some(Response::Redirect(to)) => HttpResponse::redirect(&to),
-            Some(Response::Json(body)) => HttpResponse {
-                status: web.status,
-                content_type: "application/json",
-                headers: vec![],
-                body: body.into_bytes(),
-            },
-            Some(Response::Text(body)) => HttpResponse {
-                status: web.status,
-                content_type: "text/plain; charset=utf-8",
-                headers: vec![],
-                body: body.into_bytes(),
-            },
+            Some(Response::Json(body)) => HttpResponse::new(web.status, "application/json", body),
+            Some(Response::Text(body)) => {
+                HttpResponse::new(web.status, "text/plain; charset=utf-8", body)
+            }
             Some(Response::NotFound) => {
                 it.take_nodes();
+                it.page_look = Node::default();
                 it.title = "Not found".into();
                 it.push_page_node(
                     Node::text("hero", "Page not found")
@@ -1125,13 +1235,41 @@ pub fn format_runtime(e: &RuntimeError, files: &[Source]) -> String {
             span: e.span,
         },
     );
-    for (name, span) in e.trace.iter().rev() {
-        s.push_str(&format!(
-            "     in {name}(), called from line {}\n",
-            span.line_one_based()
-        ));
+    for line in trace_lines(&e.trace) {
+        s.push_str(&format!("     {line}\n"));
     }
     s
+}
+
+/// The calls that led to an error, newest first. A function that called itself a thousand times
+/// takes one line.
+fn trace_lines(trace: &[(String, crate::span::Span)]) -> Vec<String> {
+    const SHOWN: usize = 8;
+    let mut calls: Vec<(String, usize)> = Vec::new();
+    for (name, span) in trace.iter().rev() {
+        let what = match name.as_str() {
+            "fn" => "a function".to_string(),
+            name => format!("{name}()"),
+        };
+        let line = format!("in {what}, called from line {}", span.line_one_based());
+        match calls.last_mut() {
+            Some((last, times)) if *last == line => *times += 1,
+            _ => calls.push((line, 1)),
+        }
+    }
+    let more = calls.len().saturating_sub(SHOWN);
+    calls.truncate(SHOWN);
+    let mut out: Vec<String> = calls
+        .into_iter()
+        .map(|(line, times)| match times {
+            1 => line,
+            n => format!("{line} ({n} times)"),
+        })
+        .collect();
+    if more > 0 {
+        out.push(format!("and {more} more"));
+    }
+    out
 }
 
 fn diagnostic_html(
@@ -1156,12 +1294,8 @@ fn diagnostic_html(
         "<pre><code>{}</code></pre>",
         escape(&snippet(text, span.line, span.col, span.len))
     ));
-    for (name, sp) in trace.iter().rev() {
-        s.push_str(&format!(
-            "<p class=\"small muted\">in {}(), called from line {}</p>",
-            escape(name),
-            sp.line_one_based()
-        ));
+    for line in trace_lines(trace) {
+        s.push_str(&format!("<p class=\"small muted\">{}</p>", escape(&line)));
     }
     s.push_str("</div>");
     s
@@ -1169,9 +1303,9 @@ fn diagnostic_html(
 
 fn error_document(title: &str, body_html: &str) -> String {
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{t}</title><style>:root{{--accent:#d6334a}}{css}</style></head><body><main class=\"wrap\"><h1>{t}</h1>{body_html}</main></body></html>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{t}</title><style>{css}</style></head><body><main class=\"wrap\"><h1>{t}</h1>{body_html}</main></body></html>",
         t = escape(title),
-        css = super::ui::CSS
+        css = stylesheet(&Theme::with_accent("#d6334a"), "")
     )
 }
 
@@ -1258,7 +1392,11 @@ fn write_response(stream: &mut TcpStream, resp: &HttpResponse, head_only: bool) 
         resp.body.len()
     );
     out.push_str("X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\n");
-    out.push_str("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self' https: data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n");
+    let live = match &resp.nonce {
+        Some(n) => format!(" script-src 'nonce-{n}'; connect-src 'self';"),
+        None => String::new(),
+    };
+    out.push_str(&format!("Content-Security-Policy: default-src 'none';{live} style-src 'unsafe-inline'; img-src 'self' https: data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n"));
     if resp.content_type.starts_with("text/html") {
         out.push_str("Cache-Control: no-store\r\n");
     }
@@ -1318,14 +1456,15 @@ pub fn serve_listener(app: Arc<App>, listener: TcpListener) -> std::io::Result<(
             continue;
         }
         let app = app.clone();
+        let waiting = active.clone();
         let active = active.clone();
         active.fetch_add(1, Ordering::SeqCst);
-        std::thread::spawn(move || {
+        let serve = move || {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
             if let Some(req) = read_request(&mut stream) {
                 let started = Instant::now();
-                let resp =
+                let mut resp =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.handle(&req)))
                         .unwrap_or_else(|_| {
                             HttpResponse::html(
@@ -1336,7 +1475,12 @@ pub fn serve_listener(app: Arc<App>, listener: TcpListener) -> std::io::Result<(
                                 ),
                             )
                         });
+                app.add_live_reload(&req, &mut resp);
                 write_response(&mut stream, &resp, req.method == "HEAD");
+                if req.path == LIVE {
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                }
                 let color = if resp.status >= 500 {
                     31
                 } else if resp.status >= 400 {
@@ -1353,9 +1497,131 @@ pub fn serve_listener(app: Arc<App>, listener: TcpListener) -> std::io::Result<(
                 );
             }
             active.fetch_sub(1, Ordering::SeqCst);
-        });
+        };
+        let thread = std::thread::Builder::new().stack_size(STACK).spawn(serve);
+        if thread.is_err() {
+            // The machine is out of threads, so this visitor is turned away.
+            waiting.fetch_sub(1, Ordering::SeqCst);
+        }
     }
     Ok(())
+}
+
+/// Makes requests straight to an app, for `test` blocks.
+pub struct TestBrowser {
+    app: Arc<App>,
+    session: String,
+}
+
+impl TestBrowser {
+    pub fn new(app: Arc<App>) -> Self {
+        let session = token();
+        app.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                session.clone(),
+                Session {
+                    user: None,
+                    csrf: token(),
+                    flash: None,
+                    seen: Instant::now(),
+                },
+            );
+        TestBrowser { app, session }
+    }
+
+    fn once(&self, method: &str, target: &str, form: &[(String, String)]) -> HttpResponse {
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let csrf = self
+            .app
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.session)
+            .map(|s| s.csrf.clone())
+            .unwrap_or_default();
+        let body = form
+            .iter()
+            .chain([&("_csrf".to_string(), csrf)])
+            .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        self.app.handle(&Request {
+            method: method.into(),
+            path: url_decode(path),
+            query: parse_pairs(query),
+            headers: vec![("cookie".into(), format!("rb_session={}", self.session))],
+            body: body.into_bytes(),
+        })
+    }
+}
+
+impl super::testing::Browser for TestBrowser {
+    fn request(&mut self, method: &str, path: &str, form: Vec<(String, String)>) -> Reply {
+        let mut path = path.to_string();
+        let mut resp = self.once(method, &path, &form);
+        for _ in 0..10 {
+            let next = resp.headers.iter().find(|(k, _)| k == "Location");
+            let Some((_, to)) = next.cloned() else { break };
+            resp = self.once("GET", &to, &[]);
+            path = to;
+        }
+        Reply {
+            status: resp.status,
+            path,
+            is_html: resp.content_type.starts_with("text/html"),
+            body: String::from_utf8_lossy(&resp.body).into_owned(),
+        }
+    }
+
+    fn log_in(&mut self, user: u64) {
+        self.app.save_login(&self.session, Some(user));
+    }
+}
+
+/// How one `test` block went.
+pub struct TestResult {
+    pub name: String,
+    pub place: String,
+    /// The error, formatted for a terminal.
+    pub error: Option<String>,
+    pub output: String,
+}
+
+/// Run every `test` block whose name contains `only`, each against its own empty database.
+pub fn run_tests(root: &Path, only: &str) -> Result<Vec<TestResult>, String> {
+    let mut results = Vec::new();
+    for i in 0.. {
+        let app = Arc::new(App::open_for_tests(root)?);
+        let mut out = Vec::new();
+        let (name, place, error) = {
+            let (mut it, files) = app
+                .interp(&mut out)
+                .map_err(|e| format_runtime(&e, &app.files()))?;
+            let Some((def, file)) = it.tests.get(i).cloned() else {
+                break;
+            };
+            if !def.name.to_lowercase().contains(&only.to_lowercase()) {
+                continue;
+            }
+            it.browser = Some(Box::new(TestBrowser::new(app.clone())));
+            let place = format!("{file}:{}", def.span.line_one_based());
+            let result = it.run_test(&def, file);
+            (
+                def.name,
+                place,
+                result.err().map(|e| format_runtime(&e, &files)),
+            )
+        };
+        results.push(TestResult {
+            name,
+            place,
+            error,
+            output: String::from_utf8_lossy(&out).into_owned(),
+        });
+    }
+    Ok(results)
 }
 
 #[cfg(test)]
@@ -1710,6 +1976,266 @@ post "/upload" {
         assert!(up_body.contains("\"size\":12"), "{up_body}");
 
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    const SHOP: &str = r#"#define CHILL
+auth
+model Tag { name: text required }
+model Item {
+  name: text required
+  size: choice("small", "big") = "small"
+  sold: bool
+  price: number
+  owner: User
+}
+resource Item
+resource Tag
+"#;
+
+    fn sign_up(b: &mut Browser, email: &str) {
+        let r = b.post(
+            "/signup",
+            &format!("name=Someone&email={email}&password=long-enough"),
+        );
+        assert_eq!(r.status, 303, "{}", String::from_utf8_lossy(&r.body));
+    }
+
+    #[test]
+    fn a_resource_has_every_page_and_keeps_other_people_out() {
+        let (app, dir) = app(SHOP);
+        let new = || Browser {
+            app: &app,
+            cookie: None,
+        };
+        let mut guest = new();
+        assert!(guest.html("/items").contains("Nothing here yet."));
+        assert_eq!(guest.req("GET", "/items/new", "").status, 303);
+
+        let mut ada = new();
+        sign_up(&mut ada, "ada@example.com");
+        // Someone else's id in the form is ignored: a new item belongs to whoever adds it.
+        let token = ada.csrf("/items/new");
+        let r = ada.req(
+            "POST",
+            "/items",
+            &format!("_csrf={token}&name=Lamp&size=big&sold=true&price=4.5&owner=99"),
+        );
+        assert_eq!(
+            location(&r),
+            "/items/1",
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
+        let page = ada.html("/items/1");
+        for want in ["Lamp", "big", "Sold", "$4.50", "/items/1/edit"] {
+            assert!(page.contains(want), "no {want} in {page}");
+        }
+
+        // The edit form remembers every kind of field, and a cleared checkbox is saved.
+        let form = ada.html("/items/1/edit");
+        assert!(form.contains("checked"), "{form}");
+        assert!(form.contains("value=\"big\" selected"), "{form}");
+        let token = ada.csrf("/items/1/edit");
+        let r = ada.req(
+            "POST",
+            "/items/1",
+            &format!("_csrf={token}&name=Lamp&size=small&sold=&price=4.5"),
+        );
+        assert_eq!(location(&r), "/items/1");
+        assert!(!ada.html("/items/1").contains("Sold"));
+
+        // A choice that isn't on the list is an error on the form.
+        let r = ada.req(
+            "POST",
+            "/items/1",
+            &format!("_csrf={token}&name=Lamp&size=huge"),
+        );
+        assert_eq!(r.status, 422);
+
+        // Everyone can look, but only the owner can change it.
+        let mut bob = new();
+        sign_up(&mut bob, "bob@example.com");
+        assert!(bob.html("/items/1").contains("Lamp"));
+        assert!(!bob.html("/items/1").contains("/items/1/edit"));
+        assert_eq!(bob.req("GET", "/items/1/edit", "").status, 404);
+        let token = bob.csrf("/items/new");
+        for path in ["/items/1", "/items/1/delete"] {
+            let r = bob.req("POST", path, &format!("_csrf={token}&name=Mine"));
+            assert_eq!(r.status, 404, "{path}");
+        }
+        assert!(bob.html("/items/1").contains("Lamp"));
+
+        // Without a form token, nothing happens either.
+        assert_eq!(ada.req("POST", "/items/1/delete", "").status, 403);
+        let token = ada.csrf("/items/1");
+        let r = ada.req("POST", "/items/1/delete", &format!("_csrf={token}"));
+        assert_eq!(location(&r), "/items");
+        assert_eq!(ada.req("GET", "/items/1", "").status, 404);
+
+        // A model that belongs to nobody has pages too, and they're all in the top bar.
+        assert!(ada.html("/tags/new").contains("name=\"name\""));
+        assert!(ada.html("/").contains("href=\"/tags\"") || ada.html("/tags").contains("/tags"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Everything the server sends back over a real connection.
+    fn over_the_wire(app: App, path: &str) -> String {
+        let (listener, port) = bind_available("127.0.0.1", 0, false).unwrap();
+        let app = Arc::new(app);
+        std::thread::spawn(move || serve_listener(app, listener));
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(stream, "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut out = String::new();
+        stream.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn only_a_development_server_sends_a_script() {
+        let src = "#define CHILL\nget \"/\" { page \"Hi\" { \"Hello\" } }\n";
+        let (dev, dir) = app(src);
+        let page = over_the_wire(dev, "/");
+        assert!(page.contains("<script nonce="), "{page}");
+        assert!(page.contains("script-src 'nonce-"), "{page}");
+
+        let live = over_the_wire(App::open(&dir, false).unwrap(), "/");
+        assert!(live.contains("Hello"));
+        assert!(!live.contains("script"), "{live}");
+        let poll = over_the_wire(App::open(&dir, false).unwrap(), LIVE);
+        assert!(poll.starts_with("HTTP/1.1 404"), "{poll}");
+        // A page that already knows an older version is told right away.
+        let poll = over_the_wire(App::open(&dir, true).unwrap(), &format!("{LIVE}?v=old"));
+        assert!(poll.starts_with("HTTP/1.1 200"), "{poll}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn imported_files_reload_and_show_their_source() {
+        let (_, dir) = app("#define CHILL\nget \"/\" { \"Nothing yet\" }\n");
+        std::fs::create_dir_all(dir.join("parts")).unwrap();
+        let part = dir.join("parts/greeting.rebecca");
+        std::fs::write(&part, "#define CHILL\nfn greeting() { \"Hello\" }\n").unwrap();
+        std::fs::write(
+            dir.join("app.rebecca"),
+            "#define CHILL\nimport \"parts/greeting.rebecca\"\nget \"/\" { text greeting() }\n",
+        )
+        .unwrap();
+        let app = App::open(&dir, true).unwrap_or_else(|e| panic!("{e}"));
+        let mut b = Browser {
+            app: &app,
+            cookie: None,
+        };
+        assert!(b.html("/").contains("Hello"));
+
+        let before = app.stamp();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&part, "#define CHILL\nfn greeting() {\n  1 / 0\n}\n").unwrap();
+        assert_ne!(app.stamp(), before);
+        let page = b.html("/");
+        assert!(page.contains("parts/greeting.rebecca"), "{page}");
+        assert!(page.contains("1 / 0"), "{page}");
+
+        // A typo in there is shown the same way as in any other file.
+        std::fs::write(&part, "#define CHILL\nfn greeting( {\n").unwrap();
+        assert_eq!(b.req("GET", "/", "").status, 500);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn test_blocks_run_against_an_empty_app_each() {
+        let (app, dir) = app(r#"#define CHILL
+auth
+model Post { title: text required }
+get "/" { page "Posts" { for $p in Post.all() { text $p.title }
+  if logged_in() { text "Welcome {current_user().email}" } } }
+post "/posts" { Post.create($form)
+  redirect "/", "Saved." }
+test "adds a post" {
+  $page = send "/posts", { title: "First" }
+  expect $page.path == "/"
+  expect "First" in $page.text
+  expect "Saved." in $page.text
+  expect Post.count == 1
+}
+test "starts empty" { expect Post.count == 0 }
+test "logs in" {
+  log_in(User.create({ email: "a@b.co", password: "long-enough" }))
+  expect "Welcome a@b.co" in visit("/").text
+}
+test "fails on purpose" { expect visit("/nowhere").status == 200 }
+"#);
+        // Real data is never touched.
+        app.db().insert("Post", vec![], &[]).unwrap();
+        let all = run_tests(&dir, "").unwrap();
+        let failed: Vec<_> = all.iter().filter(|r| r.error.is_some()).collect();
+        assert_eq!(all.len(), 4);
+        assert_eq!(failed.len(), 1, "{:?}", failed[0].error);
+        assert_eq!(failed[0].name, "fails on purpose");
+        let why = failed[0].error.as_deref().unwrap();
+        assert!(why.contains("404"), "{why}");
+        assert_eq!(run_tests(&dir, "EMPTY").unwrap().len(), 1);
+        assert_eq!(app.db().tables(), vec![("Post".to_string(), 1)]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn elements_become_safe_html() {
+        let (app, dir) = app(r#"#define CHILL
+style card.fancy { bold }
+fn panel($title) { card.fancy { heading $title
+  children } }
+get "/" {
+  page "All" {
+    panel "<b>" { "inside" }
+    columns 3 { text "one" }
+    card padding: 20 { text "roomy" }
+    button "Like", post: "/like?a=1&b=2"
+    popup "More" { text "hidden" }
+    link "/there" { text "a whole block" }
+    link "bad", to: "javascript:alert(1)"
+    details "Why?" { "Because" }
+    form "/find", method: "get" { field "q" }
+  }
+}
+"#);
+        let mut b = Browser {
+            app: &app,
+            cookie: None,
+        };
+        let html = b.html("/");
+        for want in [
+            "&lt;b&gt;",
+            "inside",
+            "padding:20px",
+            "action=\"/like?a=1&amp;b=2\"",
+            "popover",
+            "href=\"/there\"",
+            "<details",
+            "method=\"get\"",
+        ] {
+            assert!(html.contains(want), "no {want} in {html}");
+        }
+        assert!(!html.contains("javascript:"), "{html}");
+        // A form that only looks something up doesn't put the secret token in the address.
+        let find = html.split("action=\"/find\"").nth(1).unwrap();
+        assert!(!find.split("</form>").next().unwrap().contains("_csrf"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn every_theme_makes_a_page() {
+        for p in super::super::style::theme::PRESETS {
+            let (app, dir) = app(&format!(
+                "#define CHILL\ntheme {}\nget \"/\" {{ page \"Hi\" {{ card \"Hello\" }} }}\n",
+                p.name
+            ));
+            let mut b = Browser {
+                app: &app,
+                cookie: None,
+            };
+            assert!(b.html("/").contains("Hello"), "{}", p.name);
+            std::fs::remove_dir_all(dir).ok();
+        }
     }
 }
 

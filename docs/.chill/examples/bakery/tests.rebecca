@@ -1,0 +1,24 @@
+#define CHILL
+
+test "the menu shows what's baked" {
+  $home = visit "/"
+  expect $home.status == 200
+  expect "Country loaf" in $home
+  expect "Honey cake" not in visit("/?kind=bread")
+}
+
+test "someone can order" {
+  $page = send "/order", { name: "Marge", bake: 1, boxes: 2 }
+  expect "Thanks, Marge!" in $page
+  expect Order.count() == 1
+
+  send "/orders/1/next"
+  expect Order.find(1).status == "baking"
+}
+
+test "an order needs a name" {
+  $page = send "/order", { name: "" }
+  expect $page.status == 422
+  expect "Name is required." in $page
+  expect Order.count() == 0
+}

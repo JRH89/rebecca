@@ -9,6 +9,7 @@ use std::process::Command;
 use rebecca_core::chill::ast::Stmt;
 use rebecca_core::chill::db::Db;
 use rebecca_core::chill::parser::parse as parse_chill;
+use rebecca_core::chill::resource;
 use rebecca_core::chill::web::app_files;
 
 const IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".vscode"];
@@ -366,6 +367,16 @@ pub fn scan_problems(
     out
 }
 
+/// The text of the app's files, apart from the one that's open.
+pub fn scan_neighbors(root: &Path, active: Option<&Path>) -> Vec<String> {
+    app_files(root)
+        .iter()
+        .filter(|p| !active.is_some_and(|a| same_path(p, a)))
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .filter(|t| rebecca_core::chill::is_chill(t))
+        .collect()
+}
+
 /// Scan all chill routes in `app.rebecca` and `app/*.rebecca`.
 pub fn scan_routes(root: &Path) -> Vec<RouteItem> {
     let mut out = Vec::new();
@@ -383,6 +394,17 @@ pub fn scan_routes(root: &Path) -> Vec<RouteItem> {
             .to_string();
         let parsed = parse_chill(&text);
         for stmt in parsed.program {
+            if let Stmt::Resource(name, span) = &stmt {
+                for (method, address) in resource::routes(name) {
+                    out.push(RouteItem {
+                        method: method.to_uppercase(),
+                        path: address,
+                        file: path.clone(),
+                        display_file: display_file.clone(),
+                        line: span.line as usize,
+                    });
+                }
+            }
             if let Stmt::Route(r) = stmt {
                 out.push(RouteItem {
                     method: r.method.to_uppercase(),

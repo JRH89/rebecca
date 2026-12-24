@@ -1,12 +1,18 @@
 //! Chill mode. A file whose first line is `#define CHILL` skips the enterprise ceremony and gets a
 //! clean, fast language with a built-in web framework, database and login.
 
+pub mod assist;
 pub mod ast;
 pub mod crypto;
 pub mod db;
+pub mod docs;
 pub mod interp;
 pub mod lexer;
+pub mod looks;
 pub mod parser;
+pub mod resource;
+pub mod style;
+pub mod testing;
 pub mod ui;
 pub mod value;
 pub mod web;

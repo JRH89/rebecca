@@ -3,8 +3,10 @@ mod json;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Write};
+use std::path::Path;
 
 use json::{parse_json, Json};
+use rebecca_core::chill::web::app_files;
 use rebecca_core::{analyze_for_editor, PurpleToken, PURPLE_ERROR_TOKEN_TYPES};
 
 fn main() {
@@ -102,7 +104,11 @@ fn main() {
                 if let Some(req_id) = id {
                     let (uri, line, character) = extract_doc_pos(&msg);
                     let text = documents.get(&uri).map(String::as_str).unwrap_or("");
-                    let result = intel::completion(text, line, character);
+                    let others: Vec<String> = neighbors(&uri, text, &documents)
+                        .into_iter()
+                        .map(|(_, t)| t)
+                        .collect();
+                    let result = intel::completion(text, &others, line, character);
                     let _ = write_lsp_message(&mut writer, &ok_response(req_id, result));
                 }
             }
@@ -110,7 +116,8 @@ fn main() {
                 if let Some(req_id) = id {
                     let (uri, line, character) = extract_doc_pos(&msg);
                     let text = documents.get(&uri).map(String::as_str).unwrap_or("");
-                    let result = intel::definition(&uri, text, line, character);
+                    let others = neighbors(&uri, text, &documents);
+                    let result = intel::definition(&uri, text, &others, line, character);
                     let _ = write_lsp_message(&mut writer, &ok_response(req_id, result));
                 }
             }
@@ -124,6 +131,26 @@ fn main() {
                         .unwrap_or("");
                     let text = documents.get(uri).map(String::as_str).unwrap_or("");
                     let result = intel::format_document(text);
+                    let _ = write_lsp_message(&mut writer, &ok_response(req_id, result));
+                }
+            }
+            "textDocument/documentColor" => {
+                if let Some(req_id) = id {
+                    let (uri, _, _) = extract_doc_pos(&msg);
+                    let text = documents.get(&uri).map(String::as_str).unwrap_or("");
+                    let _ =
+                        write_lsp_message(&mut writer, &ok_response(req_id, intel::colors(text)));
+                }
+            }
+            "textDocument/colorPresentation" => {
+                if let Some(req_id) = id {
+                    let color = msg.get("params").and_then(|p| p.get("color"));
+                    let part = |name: &str| match color.and_then(|c| c.get(name)) {
+                        Some(Json::Number(n)) => *n,
+                        _ => 0.0,
+                    };
+                    let result =
+                        intel::color_text(part("red"), part("green"), part("blue"), part("alpha"));
                     let _ = write_lsp_message(&mut writer, &ok_response(req_id, result));
                 }
             }
@@ -234,6 +261,61 @@ fn extract_doc_pos(msg: &Json) -> (String, usize, usize) {
     (uri, line, character)
 }
 
+/// The other files of the app a chill file belongs to, as (address, text): what's open in the
+/// editor, or else what's on disk.
+fn neighbors(uri: &str, text: &str, documents: &HashMap<String, String>) -> Vec<(String, String)> {
+    if !rebecca_core::chill::is_chill(text) {
+        return vec![];
+    }
+    let Some(path) = uri.strip_prefix("file://").map(percent_decode) else {
+        return vec![];
+    };
+    let Some(mut root) = Path::new(&path).parent() else {
+        return vec![];
+    };
+    if root.file_name().is_some_and(|n| n == "app") {
+        root = root.parent().unwrap_or(root);
+    }
+    app_files(root)
+        .into_iter()
+        .filter(|p| *p != Path::new(&path))
+        .filter_map(|p| {
+            let address = format!("file://{}", percent_encode(&p.display().to_string()));
+            let text = match documents.get(&address) {
+                Some(open) => open.clone(),
+                None => std::fs::read_to_string(&p).ok()?,
+            };
+            Some((address, text))
+        })
+        .collect()
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let code = (bytes[i] == b'%')
+            .then(|| text.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        out.push(code.unwrap_or(bytes[i]));
+        i += if code.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn percent_encode(path: &str) -> String {
+    path.bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 fn build_initialize_response(req_id: Json) -> Json {
     let token_types: Vec<Json> = PURPLE_ERROR_TOKEN_TYPES
         .iter()
@@ -260,6 +342,7 @@ fn build_initialize_response(req_id: Json) -> Json {
     capabilities.insert("completionProvider".into(), Json::Object(completion_opts));
     capabilities.insert("definitionProvider".into(), Json::Bool(true));
     capabilities.insert("documentFormattingProvider".into(), Json::Bool(true));
+    capabilities.insert("colorProvider".into(), Json::Bool(true));
     capabilities.insert(
         "semanticTokensProvider".into(),
         Json::Object(semantic_tokens),
@@ -379,6 +462,29 @@ fn encode_semantic_tokens(tokens: &[PurpleToken]) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neighbors_come_from_the_editor_or_the_disk() {
+        let dir = std::env::temp_dir().join(format!("rebecca lsp {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["app", "look", "tests"] {
+            let file = dir.join(format!("{name}.rebecca"));
+            std::fs::write(file, format!("#define CHILL\n// {name} on disk")).unwrap();
+        }
+        let address = |name: &str| {
+            format!(
+                "file://{}",
+                percent_encode(&dir.join(name).display().to_string())
+            )
+        };
+        let open = HashMap::from([(address("look.rebecca"), "#define CHILL\n// open".into())]);
+        let found = neighbors(&address("app.rebecca"), "#define CHILL\n", &open);
+        assert_eq!(found.len(), 2);
+        assert!(found[0].1.ends_with("// open"));
+        assert!(found[1].1.ends_with("tests on disk"));
+        assert!(neighbors(&address("app.rebecca"), "#ifndef A_H", &open).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn semantic_tokens_encode_purple_errors_with_deltas() {

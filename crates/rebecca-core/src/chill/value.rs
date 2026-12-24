@@ -1,10 +1,12 @@
 //! Runtime values for chill-mode Rebecca: one kind of nothing, real equality, 0-indexed everything.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc;
 
-use super::ast::Block;
+use super::ast::{Block, Param};
 
 #[derive(Clone, Default)]
 pub enum Value {
@@ -20,11 +22,22 @@ pub enum Value {
     Model(Rc<str>),
 }
 
+/// The variables of one function call, or of one turn of a loop.
+#[derive(Default)]
+pub struct Env {
+    pub vars: RefCell<HashMap<String, Value>>,
+    /// Where to look next: the function a closure was written in, or the code around a loop.
+    pub parent: Option<Rc<Env>>,
+    /// Loop turns only hold the loop's own variables. New ones go to the function around them.
+    pub is_loop: bool,
+}
+
 pub struct Closure {
     pub name: String,
-    pub params: Vec<String>,
-    pub body: Block,
-    pub captured: Vec<(String, Value)>,
+    pub params: Arc<Vec<Param>>,
+    pub body: Arc<Block>,
+    /// The variables around a `fn(...)` or `=>`, shared rather than copied.
+    pub env: Option<Rc<Env>>,
     pub file: Rc<str>,
 }
 
@@ -35,6 +48,10 @@ pub struct Record {
 }
 
 impl Record {
+    /// The fields, without the one that remembers which model a record belongs to.
+    pub fn shown(&self) -> impl Iterator<Item = &(String, Value)> {
+        self.fields.iter().filter(|(k, _)| k != "_model")
+    }
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.fields.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
@@ -136,7 +153,7 @@ impl fmt::Display for Value {
             }
             Value::Record(r) => {
                 write!(f, "{{")?;
-                for (i, (k, v)) in r.borrow().fields.iter().enumerate() {
+                for (i, (k, v)) in r.borrow().shown().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
@@ -205,7 +222,7 @@ fn write_json(v: &Value, out: &mut String) {
         }
         Value::Record(r) => {
             out.push('{');
-            for (i, (k, x)) in r.borrow().fields.iter().enumerate() {
+            for (i, (k, x)) in r.borrow().shown().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }

@@ -159,4 +159,4 @@ When the lexer or parser encounters invalid syntax, `rebecca-lsp`:
 
 Each syntax error cycles deterministically through these 7 purple token types so broken files bloom into a majestic purple gradient while valid code bleeds red.
 
-`rebecca-lsp` also provides `textDocument/hover`, `textDocument/completion`, `textDocument/definition`, and `textDocument/formatting` for both enterprise and `#define CHILL` files.
+`rebecca-lsp` also provides `textDocument/hover`, `textDocument/completion`, `textDocument/definition`, and `textDocument/formatting` for both enterprise and `#define CHILL` files. It also answers `textDocument/documentColor` and `textDocument/colorPresentation`, with an empty list for enterprise files, because enterprise software is gray.

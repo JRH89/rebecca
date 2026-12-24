@@ -10,13 +10,16 @@
       "include": "#preprocessor"
     },
     {
+      "include": "#strings"
+    },
+    {
+      "include": "#colors"
+    },
+    {
       "include": "#keywords"
     },
     {
       "include": "#variables"
-    },
-    {
-      "include": "#strings"
     },
     {
       "include": "#numbers"
@@ -33,6 +36,10 @@
           "name": "comment.block.rebecca",
           "begin": "/\\*",
           "end": "\\*/"
+        },
+        {
+          "name": "comment.line.number-sign.rebecca",
+          "match": "#(?!(?:define|ifndef|ifdef|endif|pragma|undef|include)\\b)(?!(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3,4})\\b).*$"
         }
       ]
     },
@@ -51,32 +58,81 @@
     "keywords": {
       "patterns": [
         {
-          "name": "keyword.control.rebecca",
-          "match": "\\b(if|else|for|in|fn|return|break|continue|and|or|not|model)\\b"
+          "match": "^\\s*(style)\\s+([A-Za-z_][\\w.-]*(?:\\s*,\\s*[A-Za-z_][\\w.-]*)*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.style.rebecca"
+            },
+            "2": {
+              "name": "entity.name.tag.rebecca"
+            }
+          }
+        },
+        {
+          "match": "^\\s*(theme|animation|resource)\\b(?:\\s+([A-Za-z_]\\w*))?",
+          "captures": {
+            "1": {
+              "name": "storage.type.look.rebecca"
+            },
+            "2": {
+              "name": "entity.name.type.rebecca"
+            }
+          }
+        },
+        {
+          "match": "\\b(fn)\\s+([A-Za-z_]\\w*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.function.rebecca"
+            },
+            "2": {
+              "name": "entity.name.function.rebecca"
+            }
+          }
         },
         {
           "name": "keyword.control.rebecca",
-          "match": "\\b(package|public|static|final|class|extends|void|main|throws|unless|while|do|end|typeof|as|any|alloc|free)\\b"
+          "match": "(?<![$.\\w])(if|else|for|in|fn|return|break|continue|and|or|not|model|try|catch|throw|import|unless|while)\\b(?!\\s*:(?!:))"
+        },
+        {
+          "name": "keyword.control.rebecca",
+          "match": "(?<![$.\\w])(match|repeat|test|expect)\\b(?=\\s+[^:=\\s])"
+        },
+        {
+          "name": "keyword.control.rebecca",
+          "match": "(?<![$.\\w])(package|public|static|final|class|extends|void|main|throws|function|finally|switch|case|default|goto|do|end|typeof|as|any|alloc|free)\\b(?!\\s*:(?!:))"
         },
         {
           "name": "constant.language.rebecca",
-          "match": "\\b(true|false|null|undefined|nil|NaN)\\b"
+          "match": "(?<![$.\\w])(true|false|null|undefined|nil|NaN)\\b"
         },
         {
           "name": "keyword.other.route.rebecca",
-          "match": "^\\s*(get|post|put|patch|delete)(?=\\s+\")"
+          "match": "^\\s*(get|post|put|patch|delete)(?=\\s+\\\")"
         },
         {
           "name": "storage.type.field.rebecca",
-          "match": "(?<=:)\\s*(text|longtext|number|bool|email|password|date|url)\\b|\\b(required|unique)\\b"
+          "match": "(?<=:)\\s*(text|longtext|number|bool|email|password|date|url|choice)\\b(?!\\.)|(?<![$.\\w])(required|unique)\\b(?!\\s*[(:])"
+        },
+        {
+          "name": "keyword.other.state.rebecca",
+          "match": "(?<![$.\\w])(hover|focus|pressed|disabled|open|first|last|odd|even|tablet|phone|desktop|dark|light|print)\\b(?=\\s*\\{)"
+        },
+        {
+          "name": "support.type.property-name.rebecca",
+          "match": "(?<![$.\\w?])[a-z_][\\w-]*(?=\\s*:(?!:))"
         },
         {
           "name": "support.function.element.rebecca",
-          "match": "\\b(page|heading|subheading|text|muted|small|strong|code|quote|card|grid|row|stack|box|list|item|badge|empty|spacer|divider|section|hero|alert|stat|avatar|link|button|image|table|form|field|textarea|checkbox|select|submit|auth|app|nav)\\b(?=\\s*[({]|\\s*$)"
+          "match": "(?<![$.\\w])(page|heading|subheading|text|muted|small|strong|code|quote|card|grid|columns|row|stack|center|narrow|box|list|item|badge|empty|spacer|divider|section|hero|alert|details|popup|stat|avatar|link|button|image|table|form|field|textarea|checkbox|select|submit|pagination|progress|children)\\b(?=\\s*[({\\\"'$\\[.]|\\s+[\\w-]|\\s*$)(?!\\s*(?:=|and\\b|or\\b|in\\b))"
+        },
+        {
+          "name": "support.function.builtin.rebecca",
+          "match": "(?<![$\\w])(print|debug|len|upper|lower|trim|split|join|contains|replace|starts_with|ends_with|slice|str|num|int|round|floor|ceil|abs|min|max|sum|avg|range|keys|values|has|push|pop|sort|sort_by|reverse|unique|first|last|map|filter|reject|find|find_index|index_of|count|any|all|each|reduce|group_by|min_by|max_by|take|skip|chunk|zip|flatten|compact|shuffle|insert|remove|merge|capitalize|title_case|words|lines|repeat|sqrt|pow|clamp|percent|type|json|parse_json|ask|wait|now|date|ago|random|pick|token|slug|truncate|plural|money|env|read_file|write_file|file_exists|app|nav|auth|current_user|logged_in|require_login|redirect|flash|status|not_found|params|save_upload|visit|send|log_in|IO_PrintLineEx|str_len|arrayLength|str_char_at)\\b(?=\\s*\\(|\\s+[\\\"'$\\[{]|\\s*$)"
         },
         {
           "name": "entity.name.type.model.rebecca",
-          "match": "\\b[A-Z][A-Za-z0-9]*\\b"
+          "match": "(?<![$\\w])[A-Z][A-Za-z0-9]*\\b"
         }
       ]
     },
@@ -91,9 +147,9 @@
     "strings": {
       "patterns": [
         {
-          "name": "string.quoted.double.rebecca",
-          "begin": "\"",
-          "end": "\"",
+          "name": "string.quoted.triple.rebecca",
+          "begin": "\"\"\"",
+          "end": "\"\"\"",
           "patterns": [
             {
               "name": "constant.character.escape.rebecca",
@@ -115,6 +171,83 @@
               },
               "patterns": [
                 {
+                  "include": "#keywords"
+                },
+                {
+                  "include": "#variables"
+                },
+                {
+                  "include": "#numbers"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.rebecca",
+          "begin": "\"",
+          "end": "\"|$",
+          "patterns": [
+            {
+              "name": "constant.character.escape.rebecca",
+              "match": "\\\\."
+            },
+            {
+              "name": "meta.interpolation.rebecca",
+              "begin": "\\{",
+              "end": "\\}",
+              "beginCaptures": {
+                "0": {
+                  "name": "punctuation.section.interpolation.rebecca"
+                }
+              },
+              "endCaptures": {
+                "0": {
+                  "name": "punctuation.section.interpolation.rebecca"
+                }
+              },
+              "patterns": [
+                {
+                  "include": "#keywords"
+                },
+                {
+                  "include": "#variables"
+                },
+                {
+                  "include": "#numbers"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.single.rebecca",
+          "begin": "'",
+          "end": "'|$",
+          "patterns": [
+            {
+              "name": "constant.character.escape.rebecca",
+              "match": "\\\\."
+            },
+            {
+              "name": "meta.interpolation.rebecca",
+              "begin": "\\{",
+              "end": "\\}",
+              "beginCaptures": {
+                "0": {
+                  "name": "punctuation.section.interpolation.rebecca"
+                }
+              },
+              "endCaptures": {
+                "0": {
+                  "name": "punctuation.section.interpolation.rebecca"
+                }
+              },
+              "patterns": [
+                {
+                  "include": "#keywords"
+                },
+                {
                   "include": "#variables"
                 },
                 {
@@ -130,7 +263,15 @@
       "patterns": [
         {
           "name": "constant.numeric.rebecca",
-          "match": "\\b[0-9]+(\\.[0-9]+)?\\b"
+          "match": "\\b[0-9][0-9_]*(?:\\.[0-9]+)?(?:px|%|rem|em|vh|vw|ms|s|deg)?(?!\\w)"
+        }
+      ]
+    },
+    "colors": {
+      "patterns": [
+        {
+          "name": "constant.other.color.rgb-value.rebecca",
+          "match": "#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3,4})\\b"
         }
       ]
     }

@@ -10,6 +10,7 @@ mod chill_cmd;
 mod editor;
 mod repl;
 mod scaffold;
+mod styles;
 
 use rebecca_core::{evaluate, parse_with_includes};
 

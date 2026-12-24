@@ -1,12 +1,79 @@
 //! Parser for chill-mode Rebecca. Collects every error it can instead of stopping at the first.
 
+use std::sync::Arc;
+
 use super::ast::*;
-use super::lexer::{lex, lex_at, StrPart, Tok, Token};
+use super::lexer::{lex, lex_at, lex_style, StrPart, Tok, Token};
+use super::style;
 use crate::span::Span;
 
 pub const ROUTE_METHODS: &[&str] = &["get", "post", "put", "patch", "delete"];
 pub const FIELD_TYPES: &[&str] = &[
     "text", "longtext", "number", "bool", "email", "password", "date", "url",
+];
+
+/// Type names from other languages, and what they're called here.
+const TYPE_ALIASES: &[(&str, &str)] = &[
+    ("string", "text"),
+    ("str", "text"),
+    ("int", "number"),
+    ("integer", "number"),
+    ("float", "number"),
+    ("num", "number"),
+    ("boolean", "bool"),
+];
+
+const FIELD_TYPE_HINT: &str = "Try text, longtext, number, bool, email, password, date, url, choice(\"a\", \"b\"), or a model name.";
+
+/// Functions that take a function, so `.done` inside them is short for `$it => $it.done`.
+const TAKES_FN: &[&str] = &[
+    "map",
+    "filter",
+    "reject",
+    "find",
+    "find_index",
+    "count",
+    "any",
+    "all",
+    "each",
+    "sort",
+    "sort_by",
+    "group_by",
+    "sum",
+    "avg",
+    "min",
+    "max",
+    "min_by",
+    "max_by",
+    "where",
+];
+
+/// How other languages start a statement, and what to write instead.
+const FOREIGN: &[(&str, &str)] = &[
+    ("let", "Variables don't need `let`. Write `$x = 1`."),
+    ("const", "Variables don't need `const`. Write `$x = 1`."),
+    ("var", "Variables don't need `var`. Write `$x = 1`."),
+    (
+        "function",
+        "Functions start with `fn`, like `fn greet($name) { ... }`.",
+    ),
+    (
+        "def",
+        "Functions start with `fn`, like `fn greet($name) { ... }`.",
+    ),
+    (
+        "func",
+        "Functions start with `fn`, like `fn greet($name) { ... }`.",
+    ),
+    ("elif", "Write `else if`."),
+    ("elsif", "Write `else if`."),
+    ("elseif", "Write `else if`."),
+    ("foreach", "Write `for $item in $list { ... }`."),
+    ("switch", "Write `match $x { \"a\" => ..., else => ... }`."),
+    (
+        "class",
+        "Use `model Post { ... }` for saved data, or a record like `{ name: \"Ada\" }`.",
+    ),
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -24,11 +91,7 @@ pub struct Parsed {
 
 pub fn parse(src: &str) -> Parsed {
     let (tokens, lex_errors) = lex(src);
-    let mut p = Parser {
-        tokens,
-        pos: 0,
-        errors: Vec::new(),
-    };
+    let mut p = Parser::new(tokens);
     for e in lex_errors {
         p.errors.push(Diagnostic {
             message: e.message,
@@ -43,10 +106,40 @@ pub fn parse(src: &str) -> Parsed {
     }
 }
 
+/// Parse the text of one style value, like `"2 solid red"`.
+pub fn parse_style_value(src: &str, at: Span) -> Result<Vec<StyleValue>, Diagnostic> {
+    let (tokens, errors) = lex_style(src, at.line, at.col);
+    let mut p = Parser::new(tokens);
+    let mut values = Vec::new();
+    while errors.is_empty() && !matches!(p.peek(), Tok::Newline | Tok::Eof) {
+        match p.style_value() {
+            Ok(v) => values.push(v),
+            Err(()) => break,
+        }
+    }
+    let problem = errors
+        .into_iter()
+        .map(|e| e.message)
+        .chain(p.errors.into_iter().map(|e| e.message))
+        .next();
+    match problem {
+        Some(message) => Err(Diagnostic {
+            message,
+            hint: None,
+            span: at,
+        }),
+        None => Ok(values),
+    }
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     errors: Vec<Diagnostic>,
+    /// Blocks around the current statement. Declarations only make sense at 0.
+    depth: usize,
+    /// Where a `.name` with nothing before the dot was used, until a function call claims it.
+    implicit_it: Option<Span>,
 }
 
 type PResult<T> = Result<T, ()>;
@@ -68,11 +161,45 @@ fn describe(tok: &Tok) -> String {
         Tok::Comma => "`,`".into(),
         Tok::Colon => "`:`".into(),
         Tok::Eq => "`=`".into(),
+        Tok::Dot => "`.`".into(),
+        Tok::Color(c) => format!("the color {c}"),
+        Tok::FatArrow => "`=>`".into(),
+        Tok::Question => "`?`".into(),
+        Tok::QuestionDot => "`?.`".into(),
+        Tok::QuestionQuestion => "`??`".into(),
+        Tok::Bang => "`!`".into(),
+        Tok::PlusEq => "`+=`".into(),
+        Tok::MinusEq => "`-=`".into(),
+        Tok::StarEq => "`*=`".into(),
+        Tok::SlashEq => "`/=`".into(),
+        Tok::PlusPlus => "`++`".into(),
+        Tok::MinusMinus => "`--`".into(),
+        Tok::EqEq => "`==`".into(),
+        Tok::BangEq => "`!=`".into(),
+        Tok::DotDot => "`..`".into(),
+        Tok::Ellipsis => "`...`".into(),
+        Tok::Plus => "`+`".into(),
+        Tok::Minus => "`-`".into(),
+        Tok::Star => "`*`".into(),
+        Tok::Slash => "`/`".into(),
+        Tok::Lt => "`<`".into(),
+        Tok::Gt => "`>`".into(),
+        Tok::Percent => "`%`".into(),
         other => format!("`{}`", format!("{other:?}").to_lowercase()),
     }
 }
 
 impl Parser {
+    fn new(tokens: Vec<Token>) -> Self {
+        Parser {
+            tokens,
+            pos: 0,
+            errors: Vec::new(),
+            depth: 0,
+            implicit_it: None,
+        }
+    }
+
     fn peek(&self) -> &Tok {
         &self.tokens[self.pos].tok
     }
@@ -172,6 +299,13 @@ impl Parser {
     }
 
     fn block(&mut self) -> PResult<Block> {
+        self.depth += 1;
+        let block = self.block_body();
+        self.depth -= 1;
+        block
+    }
+
+    fn block_body(&mut self) -> PResult<Block> {
         let open = self.span();
         self.expect(Tok::LBrace, "`{` to start a block")?;
         let mut out = Vec::new();
@@ -211,6 +345,25 @@ impl Parser {
     }
 
     fn statement(&mut self) -> PResult<Stmt> {
+        let outer = self.implicit_it.take();
+        let stmt = self.statement_kind();
+        self.check_implicit_it();
+        self.implicit_it = outer;
+        stmt
+    }
+
+    /// `.done` has to end up inside a call like `filter`, which gives it something to read from.
+    fn check_implicit_it(&mut self) {
+        if let Some(span) = self.implicit_it.take() {
+            self.error(
+                span,
+                "There's nothing before this dot.",
+                Some("Write `$thing.name`. The short form `.name` works inside map, filter, sort_by and friends."),
+            );
+        }
+    }
+
+    fn statement_kind(&mut self) -> PResult<Stmt> {
         let span = self.span();
         match self.peek().clone() {
             Tok::If => self.if_stmt(),
@@ -233,7 +386,7 @@ impl Parser {
                 let value = if matches!(self.peek(), Tok::Newline | Tok::RBrace | Tok::Eof) {
                     None
                 } else {
-                    Some(self.expr()?)
+                    Some(self.expr_or_command()?)
                 };
                 self.end_statement()?;
                 Ok(Stmt::Return(value, span))
@@ -301,6 +454,29 @@ impl Parser {
                 }
             }
             Tok::Model => self.model(),
+            Tok::Ident(word) if self.starts_declaration(&word) => self.declaration(&word),
+            Tok::Ident(word) if word == "repeat" && self.starts_repeat() => {
+                self.advance();
+                let count = self.expr()?;
+                let body = self.block()?;
+                Ok(Stmt::Repeat { count, body, span })
+            }
+            Tok::Ident(word)
+                if word == "expect" && !matches!(self.peek_at(1), Tok::Eq | Tok::Dot) =>
+            {
+                self.advance();
+                let e = self.expr()?;
+                self.end_statement()?;
+                Ok(Stmt::Expect(e, span))
+            }
+            Tok::Ident(word)
+                if FOREIGN.iter().any(|(w, _)| *w == word)
+                    && matches!(self.peek_at(1), Tok::Ident(_) | Tok::Var(_)) =>
+            {
+                let hint = FOREIGN.iter().find(|(w, _)| *w == word).map(|(_, h)| *h);
+                self.error(span, format!("Rebecca doesn't have `{word}`."), hint);
+                Err(())
+            }
             Tok::Ident(name)
                 if ROUTE_METHODS.contains(&name.as_str())
                     && matches!(self.peek_at(1), Tok::Str(_)) =>
@@ -380,11 +556,17 @@ impl Parser {
         Err(())
     }
 
-    fn params(&mut self) -> PResult<Vec<String>> {
+    fn params(&mut self) -> PResult<Vec<Param>> {
         self.expect(Tok::LParen, "`(`")?;
         let mut params = Vec::new();
         while !self.at(&Tok::RParen) {
-            params.push(self.var_name("a parameter like `$name`")?);
+            let name = self.var_name("a parameter like `$name`")?;
+            let default = if self.eat(&Tok::Eq) {
+                Some(self.expr()?)
+            } else {
+                None
+            };
+            params.push(Param { name, default });
             if !self.eat(&Tok::Comma) {
                 break;
             }
@@ -393,20 +575,452 @@ impl Parser {
         Ok(params)
     }
 
+    /// `{ ... }`, or `=> value` for a function that's one expression.
+    fn fn_body(&mut self) -> PResult<Block> {
+        if self.at(&Tok::FatArrow) {
+            self.arrow_body()
+        } else {
+            self.block()
+        }
+    }
+
+    fn arrow_body(&mut self) -> PResult<Block> {
+        self.expect(Tok::FatArrow, "`=>`")?;
+        self.skip_newlines();
+        if self.at(&Tok::LBrace) && !self.at_record() {
+            return self.block();
+        }
+        let outer = self.implicit_it.take();
+        let stmt = self.one_liner();
+        self.check_implicit_it();
+        self.implicit_it = outer;
+        Ok(vec![stmt?])
+    }
+
+    /// What can follow `=>` without braces: a value, a call or an assignment.
+    fn one_liner(&mut self) -> PResult<Stmt> {
+        let span = self.span();
+        let e = self.expr_or_command()?;
+        match self.assign_op() {
+            Some(op) => self.assignment(e, op, span),
+            None => Ok(Stmt::Expr(e)),
+        }
+    }
+
+    /// Whether the `{` here opens a record (`{ a: 1 }`, `{ $a, $b }`, `{}`) instead of a block.
+    fn at_record(&self) -> bool {
+        let mut n = 1;
+        while matches!(self.peek_at(n), Tok::Newline) {
+            n += 1;
+        }
+        match self.peek_at(n) {
+            Tok::RBrace | Tok::Ellipsis => true,
+            Tok::Var(_) => matches!(self.peek_at(n + 1), Tok::Comma),
+            Tok::Ident(_) | Tok::Str(_) => matches!(self.peek_at(n + 1), Tok::Colon),
+            other => keyword_text(other).is_some() && matches!(self.peek_at(n + 1), Tok::Colon),
+        }
+    }
+
     fn fn_def(&mut self) -> PResult<Stmt> {
         let span = self.span();
         self.advance();
         let Tok::Ident(name) = self.advance().tok else {
             unreachable!()
         };
-        let params = self.params()?;
-        let body = self.block()?;
+        let params = Arc::new(self.params()?);
+        let body = Arc::new(self.fn_body()?);
         Ok(Stmt::Fn(FnDef {
             name,
             params,
             body,
             span,
         }))
+    }
+
+    // ----- declarations that start with an ordinary word -----
+
+    fn starts_declaration(&self, word: &str) -> bool {
+        let next = self.peek_at(1);
+        match word {
+            "style" => matches!(next, Tok::Ident(_)),
+            "animation" => matches!(next, Tok::Ident(_)),
+            "theme" => matches!(next, Tok::LBrace | Tok::Str(_) | Tok::Ident(_)),
+            "test" => matches!(next, Tok::Str(_)) && matches!(self.peek_at(2), Tok::LBrace),
+            "resource" => {
+                matches!(next, Tok::Ident(n) if n.starts_with(|c: char| c.is_ascii_uppercase()))
+            }
+            _ => false,
+        }
+    }
+
+    fn declaration(&mut self, word: &str) -> PResult<Stmt> {
+        let span = self.span();
+        if self.depth > 0 {
+            self.error(
+                span,
+                format!("`{word}` belongs at the top level of a file."),
+                Some("Move it out of this block. Style one element with `card(padding: 20)` or `card.name`."),
+            );
+            return Err(());
+        }
+        self.advance();
+        match word {
+            "style" => {
+                let mut targets = vec![self.dotted_name("a style name")?];
+                while self.eat(&Tok::Comma) {
+                    self.skip_newlines();
+                    targets.push(self.dotted_name("another style name")?);
+                }
+                if let Tok::Ident(inside) = self.peek().clone() {
+                    let (at, outer) = (self.span(), targets[targets.len() - 1].join("."));
+                    self.error(
+                        at,
+                        format!("To style a {inside} inside {outer}, put one block in the other."),
+                        Some(&format!("Like `style {outer} {{ {inside} {{ ... }} }}`.")),
+                    );
+                    return Err(());
+                }
+                let body = self.style_body()?;
+                self.check_style(&body);
+                Ok(Stmt::Style(StyleDef {
+                    targets,
+                    body,
+                    span,
+                }))
+            }
+            "theme" => {
+                let pspan = self.span();
+                let preset = match self.peek().clone() {
+                    name @ (Tok::Str(_) | Tok::Ident(_)) => {
+                        self.advance();
+                        let name = match name {
+                            Tok::Ident(n) => n,
+                            Tok::Str(parts) => match parts.as_slice() {
+                                [StrPart::Lit(n)] => n.clone(),
+                                _ => String::new(),
+                            },
+                            _ => unreachable!(),
+                        };
+                        if style::theme::preset(&name).is_none() {
+                            let names = style::theme::PRESETS.iter().map(|p| p.name);
+                            let hint = match super::interp::closest(&name, names.clone()) {
+                                Some(c) => format!("Did you mean `{c}`?"),
+                                None => {
+                                    format!("Try {}.", names.collect::<Vec<_>>().join(", "))
+                                }
+                            };
+                            self.error(
+                                pspan,
+                                format!("There's no theme called `{name}`."),
+                                Some(&hint),
+                            );
+                        }
+                        Some((name, pspan))
+                    }
+                    _ => None,
+                };
+                let body = if self.at(&Tok::LBrace) {
+                    self.style_body()?
+                } else {
+                    self.end_statement()?;
+                    StyleBody::default()
+                };
+                self.errors.extend(style::theme::check(&body));
+                Ok(Stmt::Theme(ThemeDef { preset, body, span }))
+            }
+            "animation" => self.animation(span),
+            "test" => {
+                let Tok::Str(parts) = self.advance().tok else {
+                    unreachable!()
+                };
+                let name = parts
+                    .iter()
+                    .map(|p| match p {
+                        StrPart::Lit(s) => s.as_str(),
+                        StrPart::Code(c, _) => c.as_str(),
+                    })
+                    .collect();
+                let body = Arc::new(self.block()?);
+                Ok(Stmt::Test(TestDef { name, body, span }))
+            }
+            _ => {
+                let Tok::Ident(name) = self.advance().tok else {
+                    unreachable!()
+                };
+                self.end_statement()?;
+                Ok(Stmt::Resource(name, span))
+            }
+        }
+    }
+
+    fn check_style(&mut self, body: &StyleBody) {
+        self.errors.extend(style::check(body));
+    }
+
+    fn dotted_name(&mut self, what: &str) -> PResult<Vec<String>> {
+        let mut out = Vec::new();
+        loop {
+            let span = self.span();
+            match self.advance().tok {
+                Tok::Ident(n) => out.push(n),
+                other => {
+                    let hint = matches!(other, Tok::Dot)
+                        .then_some("Names here don't start with a dot. Just write the name.");
+                    let found = describe(&other);
+                    self.error(span, format!("Expected {what}, found {found}."), hint);
+                    return Err(());
+                }
+            }
+            if !self.eat(&Tok::Dot) {
+                return Ok(out);
+            }
+        }
+    }
+
+    fn animation(&mut self, span: Span) -> PResult<Stmt> {
+        let Tok::Ident(name) = self.advance().tok else {
+            unreachable!()
+        };
+        self.expect(Tok::LBrace, "`{` after the animation's name")?;
+        let mut frames = Vec::new();
+        loop {
+            while self.eat(&Tok::Newline) || self.eat(&Tok::Comma) {}
+            if self.eat(&Tok::RBrace) {
+                break;
+            }
+            let fspan = self.span();
+            let at = match self.advance().tok {
+                Tok::Ident(w) if w == "from" => 0.0,
+                Tok::Ident(w) if w == "to" => 100.0,
+                Tok::Num(n) if self.eat(&Tok::Percent) && (0.0..=100.0).contains(&n) => n,
+                other => {
+                    let found = describe(&other);
+                    self.error(
+                        fspan,
+                        format!("Expected a moment in the animation, found {found}."),
+                        Some("Use `from { ... }`, `50% { ... }` and `to { ... }`."),
+                    );
+                    return Err(());
+                }
+            };
+            let body = self.style_body()?;
+            self.check_style(&body);
+            frames.push((at, body));
+        }
+        if frames.is_empty() {
+            self.error(
+                span,
+                "This animation doesn't do anything yet.",
+                Some("Give it a `from { ... }` and a `to { ... }`."),
+            );
+        }
+        Ok(Stmt::Animation(AnimationDef { name, frames, span }))
+    }
+
+    // ----- style blocks -----
+
+    /// Right after the previous token, with no space between them.
+    fn touching(&self) -> bool {
+        self.pos > 0 && {
+            let (a, b) = (self.tokens[self.pos - 1].span, self.span());
+            a.line == b.line && a.col + a.len == b.col
+        }
+    }
+
+    fn style_body(&mut self) -> PResult<StyleBody> {
+        let open = self.span();
+        self.expect(Tok::LBrace, "`{` to start the styles")?;
+        let mut body = StyleBody::default();
+        loop {
+            while self.eat(&Tok::Newline) || self.eat(&Tok::Comma) {}
+            if self.eat(&Tok::RBrace) {
+                return Ok(body);
+            }
+            if self.at(&Tok::Eof) {
+                self.error(
+                    open,
+                    "This `{` is never closed.",
+                    Some("Add a matching `}`."),
+                );
+                return Err(());
+            }
+            if self.style_entry(&mut body).is_err() {
+                self.recover();
+            }
+        }
+    }
+
+    fn style_entry(&mut self, body: &mut StyleBody) -> PResult<()> {
+        let span = self.span();
+        let mut name = match self.advance().tok {
+            Tok::Ident(n) => n,
+            other => {
+                let hint = match (&other, self.peek()) {
+                    (Tok::Colon, Tok::Ident(w)) => {
+                        Some(format!("States don't need a colon. Write `{w} {{ ... }}`."))
+                    }
+                    (Tok::Dot, Tok::Ident(w)) => {
+                        Some(format!("Names don't need a dot. Write `{w} {{ ... }}`."))
+                    }
+                    _ => Some("Styles look like `padding: 20`.".into()),
+                };
+                let found = describe(&other);
+                self.error(
+                    span,
+                    format!("Expected a style, found {found}."),
+                    hint.as_deref(),
+                );
+                return Err(());
+            }
+        };
+        // `font-size` works too, for anyone arriving from CSS.
+        while self.at(&Tok::Minus) && self.touching() {
+            self.advance();
+            match self.advance().tok {
+                Tok::Ident(n) => name = format!("{name}_{n}"),
+                _ => break,
+            }
+        }
+        let mut path = vec![name];
+        while self.eat(&Tok::Dot) {
+            path.push(match self.advance().tok {
+                Tok::Ident(n) => n,
+                _ => String::new(),
+            });
+        }
+        if self.at(&Tok::LBrace) {
+            let inner = self.style_body()?;
+            body.parts.push(StylePart {
+                name: path,
+                body: inner,
+                span,
+            });
+            return Ok(());
+        }
+        let name = path.join(".");
+        let mut values = Vec::new();
+        if self.eat(&Tok::Colon) {
+            while !matches!(
+                self.peek(),
+                Tok::Newline | Tok::Comma | Tok::RBrace | Tok::Eof
+            ) {
+                values.push(self.style_value()?);
+            }
+            if values.is_empty() {
+                self.error(
+                    span,
+                    format!("`{name}` needs a value."),
+                    Some("Write something after the `:`, like `20`, `center` or `#ff3366`."),
+                );
+                return Ok(());
+            }
+        } else if !matches!(
+            self.peek(),
+            Tok::Newline | Tok::Comma | Tok::RBrace | Tok::Eof
+        ) {
+            let found = self.span();
+            let hint = format!("Write `{name}: ...`.");
+            self.error(
+                found,
+                format!("There's a `:` missing after `{name}`."),
+                Some(&hint),
+            );
+            return Err(());
+        }
+        let span = Span::new(span.line, span.col, name.len() as u32);
+        body.props.push(StyleProp { name, values, span });
+        Ok(())
+    }
+
+    fn style_value(&mut self) -> PResult<StyleValue> {
+        let span = self.span();
+        let negative = self.at(&Tok::Minus) && matches!(self.peek_at(1), Tok::Num(_));
+        if negative {
+            self.advance();
+        }
+        Ok(match self.advance().tok {
+            Tok::Num(n) => {
+                let mut unit = String::new();
+                if self.touching() {
+                    if self.eat(&Tok::Percent) {
+                        unit.push('%');
+                    } else if let Tok::Ident(u) = self.peek().clone() {
+                        self.advance();
+                        unit = u;
+                    }
+                }
+                StyleValue::Num(if negative { -n } else { n }, unit, span)
+            }
+            Tok::Color(c) => StyleValue::Color(c, span),
+            Tok::Slash => StyleValue::Word("/".into(), span),
+            Tok::True => StyleValue::Word("yes".into(), span),
+            Tok::False => StyleValue::Word("no".into(), span),
+            Tok::Str(parts) => match parts.as_slice() {
+                [StrPart::Lit(t)] => StyleValue::Text(t.clone(), span),
+                _ => StyleValue::Expr(self.string(parts, span)?),
+            },
+            Tok::Var(n) => {
+                let mut e = Expr::Var(n, span);
+                while self.eat(&Tok::Dot) {
+                    let Tok::Ident(name) = self.advance().tok else {
+                        break;
+                    };
+                    e = Expr::Member {
+                        object: Box::new(e),
+                        name,
+                        safe: false,
+                        span,
+                    };
+                }
+                StyleValue::Expr(e)
+            }
+            Tok::LParen => {
+                let e = self.expr()?;
+                self.expect(Tok::RParen, "`)`")?;
+                StyleValue::Expr(e)
+            }
+            Tok::Ident(mut word) => {
+                if self.at(&Tok::LParen) && self.touching() {
+                    self.advance();
+                    let mut args = vec![Vec::new()];
+                    loop {
+                        match self.peek() {
+                            Tok::RParen => break,
+                            Tok::Comma => {
+                                self.advance();
+                                args.push(Vec::new());
+                            }
+                            Tok::Newline | Tok::RBrace | Tok::Eof => break,
+                            _ => {
+                                let v = self.style_value()?;
+                                args.last_mut().unwrap().push(v);
+                            }
+                        }
+                    }
+                    self.expect(Tok::RParen, &format!("`)` to close `{word}(`"))?;
+                    args.retain(|a| !a.is_empty());
+                    return Ok(StyleValue::Call(word, args, span));
+                }
+                while matches!(self.peek(), Tok::Dot | Tok::Minus)
+                    && self.touching()
+                    && matches!(self.peek_at(1), Tok::Ident(_))
+                {
+                    let sep = if self.at(&Tok::Dot) { '.' } else { '_' };
+                    self.advance();
+                    if let Tok::Ident(n) = self.advance().tok {
+                        word.push(sep);
+                        word.push_str(&n);
+                    }
+                }
+                let len = word.len() as u32;
+                StyleValue::Word(word, Span::new(span.line, span.col, len))
+            }
+            other => {
+                let found = describe(&other);
+                self.error(span, format!("{found} can't be used in a style."), None);
+                return Err(());
+            }
+        })
     }
 
     fn model(&mut self) -> PResult<Stmt> {
@@ -446,27 +1060,46 @@ impl Parser {
                     return Err(());
                 }
             };
-            self.expect(Tok::Colon, "`:` after the field name")?;
-            let tspan = self.span();
-            let ty = match self.advance().tok {
-                Tok::Ident(t) => t,
-                other => {
-                    self.error(tspan, format!("Expected a field type, found {}.", describe(&other)), Some("Try text, longtext, number, bool, email, password, date, url, or a model name."));
-                    return Err(());
-                }
-            };
-            if !FIELD_TYPES.contains(&ty.as_str())
-                && !ty.starts_with(|c: char| c.is_ascii_uppercase())
-            {
-                self.error(tspan, format!("`{ty}` isn't a field type."), Some("Try text, longtext, number, bool, email, password, date, url, or a model name."));
-            }
             let mut field = FieldDef {
                 name: fname,
-                ty,
+                ty: "text".into(),
                 required: false,
                 unique: false,
+                choices: vec![],
+                default: None,
                 span: fspan,
             };
+            // A field on its own is text: `title` means `title: text`.
+            if self.eat(&Tok::Colon) {
+                let tspan = self.span();
+                let ty = match self.advance().tok {
+                    Tok::Ident(t) => t,
+                    other => {
+                        let found = describe(&other);
+                        self.error(
+                            tspan,
+                            format!("Expected a field type, found {found}."),
+                            Some(FIELD_TYPE_HINT),
+                        );
+                        return Err(());
+                    }
+                };
+                field.ty = TYPE_ALIASES
+                    .iter()
+                    .find(|(from, _)| *from == ty)
+                    .map_or(ty, |(_, to)| to.to_string());
+                if field.ty == "choice" {
+                    field.choices = self.choices(tspan)?;
+                } else if !FIELD_TYPES.contains(&field.ty.as_str())
+                    && !field.ty.starts_with(|c: char| c.is_ascii_uppercase())
+                {
+                    self.error(
+                        tspan,
+                        format!("`{}` isn't a field type.", field.ty),
+                        Some(FIELD_TYPE_HINT),
+                    );
+                }
+            }
             while let Tok::Ident(m) = self.peek().clone() {
                 match m.as_str() {
                     "required" => field.required = true,
@@ -474,18 +1107,57 @@ impl Parser {
                     "optional" => field.required = false,
                     other => {
                         let s = self.span();
-                        self.error(
-                            s,
-                            format!("`{other}` isn't a field option."),
-                            Some("Options are `required` and `unique`."),
-                        );
+                        let hint = if FIELD_TYPES.contains(&other) {
+                            format!("Put a `:` before the type: `{}: {other}`.", field.name)
+                        } else {
+                            "Options are `required`, `unique` and `= value` for a default.".into()
+                        };
+                        self.error(s, format!("`{other}` isn't a field option."), Some(&hint));
                     }
                 }
                 self.advance();
             }
+            if self.eat(&Tok::Eq) {
+                field.default = Some(self.expr()?);
+            }
+            if !matches!(
+                self.peek(),
+                Tok::Newline | Tok::Comma | Tok::RBrace | Tok::Eof
+            ) {
+                let s = self.span();
+                let found = describe(self.peek());
+                self.error(
+                    s,
+                    format!("Unexpected {found} after this field."),
+                    Some("Put each field on its own line, or separate them with commas."),
+                );
+                return Err(());
+            }
             fields.push(field);
         }
         Ok(Stmt::Model(ModelDef { name, fields, span }))
+    }
+
+    /// The options of `choice("draft", "live")`.
+    fn choices(&mut self, span: Span) -> PResult<Vec<String>> {
+        let hint = Some("Write it like `status: choice(\"draft\", \"live\")`.");
+        let mut out = Vec::new();
+        if self.eat(&Tok::LParen) {
+            while let Tok::Str(parts) = self.peek().clone() {
+                self.advance();
+                if let [StrPart::Lit(s)] = parts.as_slice() {
+                    out.push(s.clone());
+                }
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            if self.eat(&Tok::RParen) && !out.is_empty() {
+                return Ok(out);
+            }
+        }
+        self.error(span, "`choice` needs a list of options.", hint);
+        Err(())
     }
 
     fn route(&mut self, method: String) -> PResult<Stmt> {
@@ -506,7 +1178,7 @@ impl Parser {
                 return Err(());
             }
         };
-        let body = self.block()?;
+        let body = Arc::new(self.block()?);
         Ok(Stmt::Route(RouteDef {
             method,
             path,
@@ -515,67 +1187,242 @@ impl Parser {
         }))
     }
 
-    fn expr_statement(&mut self) -> PResult<Stmt> {
-        let span = self.span();
-        let mut expr = self.expr()?;
-        let op = match self.peek() {
-            Tok::Eq => Some(AssignOp::Set),
-            Tok::PlusEq => Some(AssignOp::Add),
-            Tok::MinusEq => Some(AssignOp::Sub),
-            _ => None,
-        };
-        if let Some(op) = op {
-            if !matches!(
-                expr,
-                Expr::Var(..) | Expr::Member { .. } | Expr::Index { .. }
-            ) {
-                let s = expr.span();
-                let hint = if let Expr::Ident(n, _) = &expr {
-                    Some(format!("Did you mean `${n}`? Variables start with `$`."))
-                } else {
-                    None
-                };
-                self.errors.push(Diagnostic {
-                    message: "You can only assign to a variable, a field or a list item.".into(),
-                    hint,
-                    span: s,
-                });
-                return Err(());
-            }
-            self.advance();
-            let value = self.expr()?;
-            self.end_statement()?;
-            return Ok(Stmt::Assign {
-                target: expr,
-                op,
-                value,
-                span,
-            });
+    /// `repeat 3 { ... }`, but not a call to someone's own `repeat(...)`.
+    fn starts_repeat(&self) -> bool {
+        match self.peek_at(1) {
+            Tok::Num(_) | Tok::Var(_) | Tok::Ident(_) => true,
+            Tok::LParen => self.brace_after_parens(1),
+            _ => false,
         }
-        // A `{` after a call or a bare name is a block of child elements: `card { ... }`.
-        if self.at(&Tok::LBrace) {
-            match expr {
-                Expr::Call { ref mut block, .. } if block.is_none() => *block = Some(self.block()?),
-                Expr::Ident(ref name, s) => {
-                    let name = name.clone();
-                    let b = self.block()?;
-                    expr = Expr::Call {
-                        callee: Box::new(Expr::Ident(name, s)),
-                        args: vec![],
-                        block: Some(b),
-                        span: s,
-                    };
+    }
+
+    /// Whether the `(...)` that starts `n` tokens ahead is followed by a `{`.
+    fn brace_after_parens(&self, n: usize) -> bool {
+        let mut depth = 0;
+        let mut i = n;
+        loop {
+            match self.peek_at(i) {
+                Tok::LParen => depth += 1,
+                Tok::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return matches!(self.peek_at(i + 1), Tok::LBrace);
+                    }
                 }
+                Tok::Eof | Tok::Newline => return false,
                 _ => {}
             }
-        } else if let Expr::Ident(ref name, s) = expr {
-            // A bare name on its own line is a call with no arguments: `auth`, `divider`.
-            expr = Expr::Call {
-                callee: Box::new(Expr::Ident(name.clone(), s)),
-                args: vec![],
-                block: None,
-                span: s,
+            i += 1;
+        }
+    }
+
+    /// Whether the next tokens are a call without parentheses: `button "Go", "/x"`.
+    fn at_command(&self) -> bool {
+        // `$post.update title: "Hi"` works like `Post.create title: "Hi"`.
+        let (root, on_var) = match self.peek() {
+            Tok::Ident(root) => (root, false),
+            Tok::Var(v) if matches!(self.peek_at(1), Tok::Dot) => (v, true),
+            _ => return false,
+        };
+        if self.starts_match() {
+            return false;
+        }
+        let mut n = 1;
+        while matches!(self.peek_at(n), Tok::Dot) && matches!(self.peek_at(n + 1), Tok::Ident(_)) {
+            n += 2;
+        }
+        let gap = {
+            let at = |i: usize| self.tokens[(self.pos + i).min(self.tokens.len() - 1)].span;
+            at(n - 1).col + at(n - 1).len < at(n).col
+        };
+        match self.peek_at(n) {
+            Tok::Str(_)
+            | Tok::Num(_)
+            | Tok::Var(_)
+            | Tok::Color(_)
+            | Tok::True
+            | Tok::False
+            | Tok::Null
+            | Tok::Fn => true,
+            Tok::Ident(_) => true,
+            Tok::Not => !matches!(self.peek_at(n + 1), Tok::In),
+            Tok::LBracket => gap && !on_var,
+            // `app { name: "Blog" }` and `Post.create { ... }` take a record, not a block.
+            Tok::LBrace => {
+                matches!(root.as_str(), "app" | "nav")
+                    || n > 1 && (on_var || root.starts_with(|c: char| c.is_ascii_uppercase()))
+            }
+            _ => false,
+        }
+    }
+
+    /// A value where a call may leave out its parentheses: a statement, or the right side of `=`.
+    fn expr_or_command(&mut self) -> PResult<Expr> {
+        if !self.at_command() {
+            return self.expr();
+        }
+        let span = self.span();
+        let (mut last, mut callee) = match self.advance().tok {
+            Tok::Var(name) => (name.clone(), Expr::Var(name, span)),
+            Tok::Ident(name) => (name.clone(), Expr::Ident(name, span)),
+            _ => unreachable!(),
+        };
+        while self.eat(&Tok::Dot) {
+            let at = self.span();
+            let Tok::Ident(name) = self.advance().tok else {
+                unreachable!()
             };
+            last = name.clone();
+            callee = Expr::Member {
+                object: Box::new(callee),
+                name,
+                safe: false,
+                span: at,
+            };
+        }
+        let mut args = Vec::new();
+        let mut named = Vec::new();
+        loop {
+            self.argument(&last, &mut args, &mut named)?;
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+            self.skip_newlines();
+        }
+        Ok(Expr::Call {
+            callee: Box::new(callee),
+            args,
+            named,
+            block: None,
+            span,
+        })
+    }
+
+    /// One argument of a call to `callee`: a value, or `name: value`.
+    fn argument(
+        &mut self,
+        callee: &str,
+        args: &mut Vec<Expr>,
+        named: &mut Vec<NamedArg>,
+    ) -> PResult<()> {
+        let span = self.span();
+        let name = match self.peek() {
+            Tok::Ident(n) => Some(n.clone()),
+            other => keyword_text(other).map(String::from),
+        };
+        if let (Some(name), Tok::Colon) = (name, self.peek_at(1)) {
+            self.advance();
+            self.advance();
+            self.skip_newlines();
+            let value = self.expr()?;
+            named.push(NamedArg { name, value, span });
+            return Ok(());
+        }
+        if !named.is_empty() {
+            self.error(
+                span,
+                "Values without a name go first.",
+                Some("Move this before the `name: value` ones."),
+            );
+        }
+        let outer = self.implicit_it.take();
+        let mut value = self.expr()?;
+        if TAKES_FN.contains(&callee) {
+            if let Some(span) = self.implicit_it.take() {
+                value = Expr::Lambda {
+                    params: Arc::new(vec![Param {
+                        name: "it".into(),
+                        default: None,
+                    }]),
+                    body: Arc::new(vec![Stmt::Expr(value)]),
+                    span,
+                };
+            }
+        }
+        self.implicit_it = self.implicit_it.or(outer);
+        args.push(value);
+        Ok(())
+    }
+
+    fn assign_op(&self) -> Option<AssignOp> {
+        Some(match self.peek() {
+            Tok::Eq => AssignOp::Set,
+            Tok::PlusEq | Tok::PlusPlus => AssignOp::Add,
+            Tok::MinusEq | Tok::MinusMinus => AssignOp::Sub,
+            Tok::StarEq => AssignOp::Mul,
+            Tok::SlashEq => AssignOp::Div,
+            _ => return None,
+        })
+    }
+
+    /// The rest of `target = value`, from the `=` on.
+    fn assignment(&mut self, target: Expr, op: AssignOp, span: Span) -> PResult<Stmt> {
+        let assignable = matches!(
+            target,
+            Expr::Var(..) | Expr::Member { safe: false, .. } | Expr::Index { .. }
+        );
+        let bare = root_name(&target).map(String::from);
+        if !assignable || bare.is_some() {
+            self.error(
+                target.span(),
+                "You can only assign to a variable, a field or a list item.",
+                bare.map(|n| format!("Did you mean `${n}`? Variables start with `$`."))
+                    .as_deref(),
+            );
+            return Err(());
+        }
+        let one = matches!(self.peek(), Tok::PlusPlus | Tok::MinusMinus);
+        let at = self.advance().span;
+        let value = if one {
+            Expr::Num(1.0, at)
+        } else {
+            self.expr_or_command()?
+        };
+        Ok(Stmt::Assign {
+            target,
+            op,
+            value,
+            span,
+        })
+    }
+
+    fn expr_statement(&mut self) -> PResult<Stmt> {
+        let span = self.span();
+        let mut expr = self.expr_or_command()?;
+        if let Some(op) = self.assign_op() {
+            let stmt = self.assignment(expr, op, span)?;
+            self.end_statement()?;
+            return Ok(stmt);
+        }
+        // A `{` after a call or a bare name is a block of child elements: `card { ... }`.
+        let block = if self.at(&Tok::LBrace) && !matches!(expr, Expr::Match { .. }) {
+            Some(self.block()?)
+        } else {
+            None
+        };
+        let bare = !matches!(expr, Expr::Call { .. }) && root_name(&expr).is_some();
+        match &mut expr {
+            Expr::Call { block: slot, .. } if block.is_some() => *slot = block,
+            // A bare name on its own line is a call with no arguments: `auth`, `divider.wide`.
+            _ if bare => {
+                let span = expr.span();
+                expr = Expr::Call {
+                    callee: Box::new(expr),
+                    args: vec![],
+                    named: vec![],
+                    block,
+                    span,
+                };
+            }
+            _ if block.is_some() => {
+                self.error(
+                    span,
+                    "Only elements and functions can have a `{ ... }` block.",
+                    None,
+                );
+                return Err(());
+            }
+            _ => {}
         }
         self.end_statement()?;
         Ok(Stmt::Expr(expr))
@@ -584,7 +1431,17 @@ impl Parser {
     // ----- expressions -----
 
     pub fn expr(&mut self) -> PResult<Expr> {
-        let cond = self.binary(0)?;
+        let mut cond = self.binary(0)?;
+        if self.at(&Tok::DotDot) {
+            let span = self.span();
+            self.advance();
+            let to = self.binary(0)?;
+            cond = Expr::Range {
+                from: Box::new(cond),
+                to: Box::new(to),
+                span,
+            };
+        }
         if self.eat(&Tok::Question) {
             let then = self.expr()?;
             self.expect(Tok::Colon, "`:` in this `? :` expression")?;
@@ -602,6 +1459,9 @@ impl Parser {
 
     fn binop(&self) -> Option<(BinOp, u8)> {
         Some(match self.peek() {
+            Tok::QuestionQuestion => (BinOp::Coalesce, 1),
+            Tok::In => (BinOp::In, 4),
+            Tok::Not if matches!(self.peek_at(1), Tok::In) => (BinOp::NotIn, 4),
             Tok::Or => (BinOp::Or, 1),
             Tok::And => (BinOp::And, 2),
             Tok::EqEq => (BinOp::Eq, 3),
@@ -627,6 +1487,9 @@ impl Parser {
             }
             let span = self.span();
             self.advance();
+            if op == BinOp::NotIn {
+                self.advance();
+            }
             self.skip_newlines();
             let right = self.binary(prec)?;
             left = Expr::Binary {
@@ -662,13 +1525,20 @@ impl Parser {
 
     fn postfix(&mut self) -> PResult<Expr> {
         let mut e = self.primary()?;
+        // After one `?.`, the rest of the chain is safe too.
+        let mut safe = false;
         loop {
             let span = self.span();
             if self.at(&Tok::LParen) {
                 self.advance();
+                let callee = match &e {
+                    Expr::Ident(n, _) | Expr::Member { name: n, .. } => n.clone(),
+                    _ => String::new(),
+                };
                 let mut args = Vec::new();
+                let mut named = Vec::new();
                 while !self.at(&Tok::RParen) {
-                    args.push(self.expr()?);
+                    self.argument(&callee, &mut args, &mut named)?;
                     if !self.eat(&Tok::Comma) {
                         break;
                     }
@@ -677,16 +1547,22 @@ impl Parser {
                 e = Expr::Call {
                     callee: Box::new(e),
                     args,
+                    named,
                     block: None,
                     span,
                 };
-            } else if self.eat(&Tok::Dot) {
-                let name = match self.advance().tok {
-                    Tok::Ident(n) => n,
+            } else if self.at(&Tok::Dot) || self.at(&Tok::QuestionDot) {
+                safe |= matches!(self.advance().tok, Tok::QuestionDot);
+                let tok = self.advance().tok;
+                let name = match &tok {
+                    Tok::Ident(n) => n.clone(),
+                    other if keyword_text(other).is_some() => {
+                        keyword_text(other).unwrap().to_string()
+                    }
                     other => {
                         self.error(
                             span,
-                            format!("Expected a name after `.`, found {}.", describe(&other)),
+                            format!("Expected a name after `.`, found {}.", describe(other)),
                             None,
                         );
                         return Err(());
@@ -695,9 +1571,11 @@ impl Parser {
                 e = Expr::Member {
                     object: Box::new(e),
                     name,
+                    safe,
                     span,
                 };
-            } else if self.eat(&Tok::LBracket) {
+            } else if self.at(&Tok::LBracket) {
+                self.advance();
                 let index = self.expr()?;
                 self.expect(Tok::RBracket, "`]`")?;
                 e = Expr::Index {
@@ -711,6 +1589,117 @@ impl Parser {
         }
     }
 
+    /// `$x => ...`, `($a, $b) => ...` or `() => ...`.
+    fn at_arrow(&self) -> bool {
+        match self.peek() {
+            Tok::Var(_) => matches!(self.peek_at(1), Tok::FatArrow),
+            Tok::LParen => {
+                let mut n = 1;
+                while matches!(self.peek_at(n), Tok::Var(_) | Tok::Comma) {
+                    n += 1;
+                }
+                matches!(self.peek_at(n), Tok::RParen)
+                    && matches!(self.peek_at(n + 1), Tok::FatArrow)
+            }
+            _ => false,
+        }
+    }
+
+    fn arrow(&mut self) -> PResult<Expr> {
+        let span = self.span();
+        let params = if let Tok::Var(name) = self.peek().clone() {
+            self.advance();
+            vec![Param {
+                name,
+                default: None,
+            }]
+        } else {
+            self.params()?
+        };
+        let body = Arc::new(self.arrow_body()?);
+        Ok(Expr::Lambda {
+            params: Arc::new(params),
+            body,
+            span,
+        })
+    }
+
+    /// `match $x { "a", "b" => ..., 1..5 => ..., else => ... }`. Without a value, each arm is a
+    /// condition.
+    fn match_expr(&mut self) -> PResult<Expr> {
+        let span = self.span();
+        self.advance();
+        let subject = if self.at(&Tok::LBrace) {
+            None
+        } else {
+            Some(Box::new(self.expr()?))
+        };
+        self.expect(Tok::LBrace, "`{` to start the choices")?;
+        let mut arms = Vec::new();
+        loop {
+            while self.eat(&Tok::Newline) || self.eat(&Tok::Comma) {}
+            if self.eat(&Tok::RBrace) {
+                break;
+            }
+            if self.at(&Tok::Eof) {
+                self.error(span, "This `match` is never closed.", Some("Add a `}`."));
+                return Err(());
+            }
+            let mut patterns = Vec::new();
+            let rest = matches!(self.peek(), Tok::Ident(w) if w == "_" || w == "default");
+            if rest || self.at(&Tok::Else) {
+                self.advance();
+            } else {
+                loop {
+                    patterns.push(self.expr()?);
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                    self.skip_newlines();
+                }
+            }
+            if !self.at(&Tok::FatArrow) {
+                let s = self.span();
+                let found = describe(self.peek());
+                self.error(
+                    s,
+                    format!("Expected `=>` here, found {found}."),
+                    Some("Each choice looks like `\"open\" => \"Open for business\"`."),
+                );
+                return Err(());
+            }
+            self.advance();
+            self.skip_newlines();
+            let body = if self.at(&Tok::LBrace) && !self.at_record() {
+                self.block()?
+            } else {
+                vec![self.one_liner()?]
+            };
+            arms.push(MatchArm { patterns, body });
+        }
+        Ok(Expr::Match {
+            subject,
+            arms,
+            span,
+        })
+    }
+
+    fn starts_match(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(w) if w == "match")
+            && match self.peek_at(1) {
+                Tok::LParen => self.brace_after_parens(1),
+                Tok::LBrace
+                | Tok::Var(_)
+                | Tok::Ident(_)
+                | Tok::Str(_)
+                | Tok::Num(_)
+                | Tok::True
+                | Tok::Not
+                | Tok::LBracket => true,
+                _ => false,
+            }
+    }
+
     fn primary(&mut self) -> PResult<Expr> {
         let span = self.span();
         if matches!(self.peek(), Tok::Newline | Tok::Eof | Tok::RBrace) {
@@ -721,6 +1710,17 @@ impl Parser {
             );
             return Err(());
         }
+        if self.at_arrow() {
+            return self.arrow();
+        }
+        if self.starts_match() {
+            return self.match_expr();
+        }
+        // `.done` reads a field from whatever map, filter and friends are looking at.
+        if self.at(&Tok::Dot) && matches!(self.peek_at(1), Tok::Ident(_)) {
+            self.implicit_it.get_or_insert(span);
+            return Ok(Expr::Var("it".into(), span));
+        }
         let tok = self.advance().tok;
         Ok(match tok {
             Tok::Num(n) => Expr::Num(n, span),
@@ -730,6 +1730,7 @@ impl Parser {
             Tok::Var(n) => Expr::Var(n, span),
             Tok::Ident(n) => Expr::Ident(n, span),
             Tok::Str(parts) => self.string(parts, span)?,
+            Tok::Color(c) => Expr::Str(vec![StrPiece::Lit(c)], span),
             Tok::LParen => {
                 let e = self.expr()?;
                 self.expect(Tok::RParen, "`)`")?;
@@ -738,7 +1739,12 @@ impl Parser {
             Tok::LBracket => {
                 let mut items = Vec::new();
                 while !self.at(&Tok::RBracket) {
-                    items.push(self.expr()?);
+                    if self.at(&Tok::Ellipsis) {
+                        let at = self.advance().span;
+                        items.push(Expr::Spread(Box::new(self.expr()?), at));
+                    } else {
+                        items.push(self.expr()?);
+                    }
                     if !self.eat(&Tok::Comma) {
                         break;
                     }
@@ -754,6 +1760,11 @@ impl Parser {
                         break;
                     }
                     let kspan = self.span();
+                    if self.eat(&Tok::Ellipsis) {
+                        let e = self.expr()?;
+                        fields.push((String::new(), Expr::Spread(Box::new(e), kspan)));
+                        continue;
+                    }
                     let key = match self.advance().tok {
                         Tok::Ident(k) => k,
                         Tok::Str(p) => match p.as_slice() {
@@ -785,8 +1796,8 @@ impl Parser {
                 Expr::Record(fields, span)
             }
             Tok::Fn => {
-                let params = self.params()?;
-                let body = self.block()?;
+                let params = Arc::new(self.params()?);
+                let body = Arc::new(self.fn_body()?);
                 Expr::Lambda { params, body, span }
             }
             other => {
@@ -814,11 +1825,8 @@ impl Parser {
                 StrPart::Lit(s) => pieces.push(StrPiece::Lit(s)),
                 StrPart::Code(code, at) => {
                     let (tokens, errs) = lex_at(&code, at.line, at.col);
-                    let mut sub = Parser {
-                        tokens,
-                        pos: 0,
-                        errors: Vec::new(),
-                    };
+                    let mut sub = Parser::new(tokens);
+                    sub.implicit_it = self.implicit_it;
                     for e in errs {
                         sub.errors.push(Diagnostic {
                             message: e.message,
@@ -832,6 +1840,7 @@ impl Parser {
                         sub.error(s, "Only one value fits inside `{...}` in a string.", None);
                     }
                     self.errors.append(&mut sub.errors);
+                    self.implicit_it = sub.implicit_it;
                     match parsed {
                         Ok(e) => pieces.push(StrPiece::Expr(e)),
                         Err(()) => return Err(()),
@@ -840,6 +1849,15 @@ impl Parser {
             }
         }
         Ok(Expr::Str(pieces, span))
+    }
+}
+
+/// The bare word an expression like `card.fancy` starts with.
+fn root_name(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Ident(n, _) => Some(n),
+        Expr::Member { object, .. } => root_name(object),
+        _ => None,
     }
 }
 
@@ -903,6 +1921,87 @@ get "/" {
         let p = parse("title = 3\n$x = \nmodel post {}\n");
         assert!(p.errors.len() >= 3, "{:?}", p.errors);
         assert!(p.errors[0].hint.as_deref().unwrap_or("").contains("$title"));
+    }
+
+    fn first_error(src: &str) -> (String, String) {
+        let p = parse(src);
+        let e = p
+            .errors
+            .first()
+            .unwrap_or_else(|| panic!("no error in {src}"));
+        (e.message.clone(), e.hint.clone().unwrap_or_default())
+    }
+
+    #[test]
+    fn calls_work_without_parentheses() {
+        let same = |a: &str, b: &str| {
+            // Spans differ, so compare the shape.
+            let shape = |s: &str| {
+                let text = format!("{:?}", ok(s));
+                let mut out = String::new();
+                let mut rest = text.as_str();
+                while let Some(i) = rest.find("Span {") {
+                    out.push_str(&rest[..i]);
+                    rest = &rest[i + rest[i..].find('}').unwrap() + 1..];
+                }
+                out + rest
+            };
+            assert_eq!(shape(a), shape(b), "{a}");
+        };
+        same("button \"Go\", \"/x\"", "button(\"Go\", \"/x\")");
+        same("print $a + 1, not $b", "print($a + 1, not $b)");
+        same(
+            "card.fancy { text \"hi\" }",
+            "card.fancy() { text(\"hi\") }",
+        );
+        same(
+            "$p = Post.create { title: \"x\" }",
+            "$p = Post.create({ title: \"x\" })",
+        );
+        same("app { name: \"x\" }", "app({ name: \"x\" })");
+        same(
+            "button \"Go\", tone: \"ghost\"",
+            "button(\"Go\", tone: \"ghost\")",
+        );
+        same("$l.map(.name)", "$l.map($it => $it.name)");
+        same("$l.count(not .done)", "$l.count(fn($it) { not $it.done })");
+    }
+
+    #[test]
+    fn functions_can_span_lines_inside_a_call() {
+        ok("$l.map(fn($x) {\n  $y = $x + 1\n  return $y\n})");
+        ok("$l.map($x => {\n  name: $x\n})");
+    }
+
+    #[test]
+    fn habits_from_other_languages_get_a_hint() {
+        assert!(first_error("let x = 5").1.contains("$x = 1"));
+        assert!(first_error("def greet(name) {}").1.contains("fn greet"));
+        assert!(first_error("text(.name)")
+            .0
+            .contains("nothing before this dot"));
+        assert!(first_error("get \"/\" { style card { bold } }")
+            .0
+            .contains("top level"));
+        assert!(first_error("model A { title text }")
+            .1
+            .contains("title: text"));
+    }
+
+    #[test]
+    fn style_blocks_report_typos() {
+        ok("style card.fancy, box {\n  padding: 10 20\n  hover { lift: 4, shadow: big }\n  font-size: 20;\n}");
+        assert!(first_error("style card { paddin: 10 }")
+            .1
+            .contains("padding"));
+        assert!(first_error("style card { padding 10 }")
+            .1
+            .contains("padding: ..."));
+        assert!(first_error("style card { :hover { bold } }")
+            .1
+            .contains("hover {"));
+        assert!(first_error("theme \"midnigt\"").1.contains("midnight"));
+        assert!(first_error("style card { shadow: hug }").1.contains("huge"));
     }
 
     #[test]

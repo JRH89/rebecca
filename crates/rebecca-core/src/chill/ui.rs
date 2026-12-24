@@ -1,5 +1,5 @@
-//! Page elements built by Rebecca code, rendered to HTML with a built-in stylesheet.
-//! Apps never write HTML, CSS or JavaScript: everything here is escaped and styled for them.
+//! Page elements built by Rebecca code, rendered to HTML.
+//! Apps never write HTML or JavaScript: everything here is escaped, and styled by `style`.
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Node {
@@ -7,6 +7,10 @@ pub struct Node {
     pub attrs: Vec<(&'static str, String)>,
     pub text: String,
     pub children: Vec<Node>,
+    /// Extra classes, from `card.fancy`.
+    pub class: String,
+    /// CSS for this one element, from `card(padding: 20)`. Already checked by the style compiler.
+    pub style: String,
 }
 
 impl Node {
@@ -79,12 +83,25 @@ fn children(n: &Node, out: &mut String) {
     render(&n.children, out);
 }
 
-fn wrap(tag: &str, class: &str, n: &Node, out: &mut String) {
-    if class.is_empty() {
-        out.push_str(&format!("<{tag}>"));
-    } else {
-        out.push_str(&format!("<{tag} class=\"{class}\">"));
+/// `class="..." style="..."` for an element, with a space in front, or nothing.
+fn look(base: &str, n: &Node) -> String {
+    let class = [base, &n.class]
+        .iter()
+        .flat_map(|c| c.split_whitespace())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out = String::new();
+    if !class.is_empty() {
+        out.push_str(&format!(" class=\"{}\"", escape(&class)));
     }
+    if !n.style.is_empty() {
+        out.push_str(&format!(" style=\"{}\"", escape(&n.style)));
+    }
+    out
+}
+
+fn wrap(tag: &str, class: &str, n: &Node, out: &mut String) {
+    out.push_str(&format!("<{tag}{}>", look(class, n)));
     children(n, out);
     out.push_str(&format!("</{tag}>"));
 }
@@ -93,18 +110,29 @@ fn render_node(n: &Node, out: &mut String) {
     match n.kind {
         "heading" => wrap("h1", "", n, out),
         "subheading" => wrap("h2", "", n, out),
-        "text" => wrap("p", "", n, out),
+        "text" => wrap("p", "text", n, out),
         "muted" => wrap("p", "muted", n, out),
         "small" => wrap("p", "small muted", n, out),
         "strong" => wrap("strong", "", n, out),
         "code" => {
-            out.push_str("<pre><code>");
+            out.push_str(&format!("<pre{}><code>", look("", n)));
             out.push_str(&escape(&n.text));
             out.push_str("</code></pre>");
         }
         "quote" => wrap("blockquote", "", n, out),
         "card" => wrap("div", "card", n, out),
         "grid" => wrap("div", "grid", n, out),
+        "center" => wrap("div", "stack center", n, out),
+        "columns" => {
+            // As many columns as asked for, or one for each thing inside.
+            let count = match n.get("n").parse::<usize>() {
+                Ok(n) => n.clamp(1, 12),
+                Err(_) => n.children.len().clamp(1, 4),
+            };
+            let mut n = n.clone();
+            n.style = format!("--n:{count};{}", n.style);
+            wrap("div", "columns", &n, out);
+        }
         "row" => wrap("div", "row", n, out),
         "stack" => wrap("div", "stack", n, out),
         "box" => wrap("div", "box", n, out),
@@ -113,18 +141,36 @@ fn render_node(n: &Node, out: &mut String) {
         "item" => wrap("li", "", n, out),
         "badge" => wrap("span", &format!("badge {}", n.get("tone")), n, out),
         "empty" => wrap("div", "empty", n, out),
-        "spacer" => out.push_str("<div class=\"spacer\"></div>"),
-        "divider" => out.push_str("<hr>"),
+        "spacer" => out.push_str(&format!("<div{}></div>", look("spacer", n))),
+        "divider" => out.push_str(&format!("<hr{}>", look("", n))),
+        "details" => {
+            out.push_str(&format!(
+                "<details{}{}><summary>{}</summary>",
+                look("details", n),
+                if n.get("open") == "true" { " open" } else { "" },
+                escape(&n.text)
+            ));
+            render(&n.children, out);
+            out.push_str("</details>");
+        }
+        // The browser opens, closes and traps focus by itself, so this needs no JavaScript.
+        "popup" => {
+            let id = escape(n.get("id"));
+            out.push_str(&format!(
+                "<button type=\"button\" class=\"btn {}\" popovertarget=\"{id}\">{}</button><div popover id=\"{id}\"{}>",
+                escape(n.get("tone")),
+                escape(&n.text),
+                look("popup", n)
+            ));
+            render(&n.children, out);
+            out.push_str("</div>");
+        }
         "section" => {
-            let id = n.get("id");
-            if id.is_empty() {
-                out.push_str("<section class=\"section\">");
-            } else {
-                out.push_str(&format!(
-                    "<section id=\"{}\" class=\"section\">",
-                    escape(id)
-                ));
-            }
+            let id = match n.get("id") {
+                "" => String::new(),
+                id => format!(" id=\"{}\"", escape(id)),
+            };
+            out.push_str(&format!("<section{id}{}>", look("section", n)));
             if !n.get("title").is_empty() {
                 out.push_str(&format!("<h2>{}</h2>", escape(n.get("title"))));
             }
@@ -132,7 +178,7 @@ fn render_node(n: &Node, out: &mut String) {
             out.push_str("</section>");
         }
         "hero" => {
-            out.push_str("<header class=\"hero\">");
+            out.push_str(&format!("<header{}>", look("hero", n)));
             out.push_str(&format!("<h1>{}</h1>", escape(&n.text)));
             if !n.get("subtitle").is_empty() {
                 out.push_str(&format!(
@@ -146,7 +192,8 @@ fn render_node(n: &Node, out: &mut String) {
         "alert" => wrap("div", &format!("alert {}", n.get("tone")), n, out),
         "stat" => {
             out.push_str(&format!(
-                "<div class=\"stat\"><span class=\"stat-value\">{}</span><span class=\"stat-label\">{}</span></div>",
+                "<div{}><span class=\"stat-value\">{}</span><span class=\"stat-label\">{}</span></div>",
+                look("stat", n),
                 escape(n.get("value")),
                 escape(&n.text)
             ));
@@ -155,7 +202,7 @@ fn render_node(n: &Node, out: &mut String) {
             let pct = escape(n.get("value"));
             let raw = escape(n.get("raw"));
             let max = escape(n.get("max"));
-            out.push_str("<div class=\"progress-wrap\">");
+            out.push_str(&format!("<div{}>", look("progress-wrap", n)));
             if !n.text.is_empty() {
                 out.push_str(&format!(
                     "<div class=\"progress-label\"><span>{}</span><span class=\"muted\">{raw} / {max}</span></div>",
@@ -175,34 +222,47 @@ fn render_node(n: &Node, out: &mut String) {
                 .collect::<String>()
                 .to_uppercase();
             out.push_str(&format!(
-                "<span class=\"avatar\" title=\"{}\">{}</span>",
+                "<span{} title=\"{}\">{}</span>",
+                look("avatar", n),
                 escape(&n.text),
                 escape(&initials)
             ));
         }
-        "link" => out.push_str(&format!(
-            "<a href=\"{}\"{}>{}</a>",
-            safe_url(n.get("href")),
-            if n.get("inline").is_empty() {
+        // A link can hold other elements, so a whole card can be clickable.
+        "link" => {
+            let class = if n.get("inline").is_empty() {
                 ""
             } else {
-                " class=\"inline-link\""
-            },
+                "inline-link"
+            };
+            out.push_str(&format!(
+                "<a href=\"{}\"{}>",
+                safe_url(n.get("href")),
+                look(class, n)
+            ));
+            children(n, out);
+            out.push_str("</a>");
+        }
+        // A button that doesn't go anywhere sends the form it's in.
+        "button" if n.get("href").is_empty() => out.push_str(&format!(
+            "<button{} type=\"submit\">{}</button>",
+            look(&format!("btn {}", n.get("tone")), n),
             escape(&n.text)
         )),
         "button" => out.push_str(&format!(
-            "<a class=\"btn {}\" href=\"{}\">{}</a>",
-            escape(n.get("tone")),
+            "<a{} href=\"{}\">{}</a>",
+            look(&format!("btn {}", n.get("tone")), n),
             safe_url(n.get("href")),
             escape(&n.text)
         )),
         "image" => out.push_str(&format!(
-            "<img src=\"{}\" alt=\"{}\" loading=\"lazy\">",
+            "<img src=\"{}\" alt=\"{}\" loading=\"lazy\"{}>",
             safe_url(n.get("src")),
-            escape(n.get("alt"))
+            escape(n.get("alt")),
+            look("", n)
         )),
         "table" => {
-            out.push_str("<div class=\"table-wrap\"><table>");
+            out.push_str(&format!("<div{}><table>", look("table-wrap", n)));
             render(&n.children, out);
             out.push_str("</table></div>");
         }
@@ -215,14 +275,19 @@ fn render_node(n: &Node, out: &mut String) {
             } else {
                 ""
             };
+            let search = n.get("search") == "true";
             out.push_str(&format!(
-                "<form method=\"post\" action=\"{}\"{enctype} class=\"form\">",
-                safe_url(n.get("action"))
+                "<form method=\"{}\" action=\"{}\"{enctype}{}>",
+                if search { "get" } else { "post" },
+                safe_url(n.get("action")),
+                look("form", n)
             ));
-            out.push_str(&format!(
-                "<input type=\"hidden\" name=\"_csrf\" value=\"{}\">",
-                escape(n.get("csrf"))
-            ));
+            if !search {
+                out.push_str(&format!(
+                    "<input type=\"hidden\" name=\"_csrf\" value=\"{}\">",
+                    escape(n.get("csrf"))
+                ));
+            }
             if !n.get("method").is_empty() {
                 out.push_str(&format!(
                     "<input type=\"hidden\" name=\"_method\" value=\"{}\">",
@@ -263,28 +328,42 @@ fn render_node(n: &Node, out: &mut String) {
             };
             let err = n.get("error");
             out.push_str(&format!(
-                "<label class=\"field{}\"><span>{}</span>",
-                if err.is_empty() { "" } else { " invalid" },
+                "<label{}><span>{}</span>",
+                look(
+                    if err.is_empty() {
+                        "field"
+                    } else {
+                        "field invalid"
+                    },
+                    n
+                ),
                 escape(&n.text)
             ));
             match n.get("control") {
-                "textarea" => out.push_str(&format!("<textarea name=\"{name}\" rows=\"6\">{}</textarea>", escape(n.get("value")))),
+                "textarea" => out.push_str(&format!("<textarea name=\"{name}\" rows=\"6\" placeholder=\"{}\">{}</textarea>", escape(n.get("placeholder")), escape(n.get("value")))),
                 "checkbox" => out.push_str(&format!(
-                    "<input type=\"hidden\" name=\"{name}\" value=\"false\"><input type=\"checkbox\" name=\"{name}\" value=\"true\"{}>",
+                    "<input type=\"hidden\" name=\"{name}\" value=\"\"><input type=\"checkbox\" name=\"{name}\" value=\"true\"{}>",
                     if n.get("value") == "true" { " checked" } else { "" }
                 )),
                 "select" => {
                     out.push_str(&format!("<select name=\"{name}\">"));
                     for opt in &n.children {
-                        let sel = if opt.text == n.get("value") { " selected" } else { "" };
-                        out.push_str(&format!("<option{sel}>{}</option>", escape(&opt.text)));
+                        let has_value = opt.attrs.iter().any(|(k, _)| *k == "value");
+                        let sent = if has_value { opt.get("value") } else { &opt.text };
+                        let sel = if sent == n.get("value") { " selected" } else { "" };
+                        let value = if has_value { format!(" value=\"{}\"", escape(sent)) } else { String::new() };
+                        out.push_str(&format!("<option{value}{sel}>{}</option>", escape(&opt.text)));
                     }
                     out.push_str("</select>");
                 }
                 _ => {
                     let value = if ty == "password" { String::new() } else { escape(n.get("value")) };
                     let req = if n.get("required") == "true" { " required" } else { "" };
-                    out.push_str(&format!("<input type=\"{ty}\" name=\"{name}\" value=\"{value}\"{req}>"));
+                    let hint = match n.get("placeholder") {
+                        "" => String::new(),
+                        t => format!(" placeholder=\"{}\"", escape(t)),
+                    };
+                    out.push_str(&format!("<input type=\"{ty}\" name=\"{name}\" value=\"{value}\"{hint}{req}>"));
                 }
             }
             if !err.is_empty() {
@@ -293,8 +372,8 @@ fn render_node(n: &Node, out: &mut String) {
             out.push_str("</label>");
         }
         "submit" => out.push_str(&format!(
-            "<button class=\"btn {}\" type=\"submit\">{}</button>",
-            escape(n.get("tone")),
+            "<button{} type=\"submit\">{}</button>",
+            look(&format!("btn {}", n.get("tone")), n),
             escape(&n.text)
         )),
         "debug" => {
@@ -317,6 +396,14 @@ pub struct Shell<'a> {
     pub auth: bool,
     pub csrf: &'a str,
     pub flash: Option<&'a str>,
+    /// The page's whole stylesheet.
+    pub css: &'a str,
+    /// Classes and styles for this page, from `page.landing "Hi" { ... }`.
+    pub look: &'a Node,
+    /// Hide the top bar.
+    pub bare: bool,
+    /// Text for the footer: `None` for the usual one, empty for no footer.
+    pub footer: Option<&'a str>,
     pub body: &'a [Node],
 }
 
@@ -356,8 +443,35 @@ pub fn document(s: &Shell) -> String {
     let theme = escape(s.accent);
     out.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
     out.push_str(&format!(
-        "<meta name=\"theme-color\" content=\"{theme}\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,{icon}\"><title>{title}</title><style>:root{{--accent:{theme}}}{CSS}</style></head><body>"
+        "<meta name=\"theme-color\" content=\"{theme}\"><link rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,{icon}\"><title>{title}</title><style>{}</style></head><body{}>",
+        s.css,
+        look("", s.look)
     ));
+    if !s.bare {
+        bar(s, &mut out);
+    }
+    out.push_str("<main class=\"wrap\">");
+    if let Some(f) = s.flash {
+        out.push_str(&format!("<div class=\"alert success\">{}</div>", escape(f)));
+    }
+    render(s.body, &mut out);
+    out.push_str("</main>");
+    match s.footer {
+        Some("") => {}
+        Some(text) => out.push_str(&format!(
+            "<footer class=\"wrap muted small\">{}</footer>",
+            escape(text)
+        )),
+        None => out.push_str(&format!(
+            "<footer class=\"wrap muted small\">{} · built with Rebecca</footer>",
+            escape(s.app_name)
+        )),
+    }
+    out.push_str("</body></html>");
+    out
+}
+
+fn bar(s: &Shell, out: &mut String) {
     out.push_str(&format!("<nav class=\"top\"><div class=\"wrap\"><a class=\"brand\" href=\"/\">{}</a><div class=\"links\">", escape(s.app_name)));
     for (label, href) in s.nav {
         out.push_str(&format!(
@@ -376,81 +490,8 @@ pub fn document(s: &Shell) -> String {
             None => out.push_str("<a href=\"/login\">Log in</a><a class=\"btn small\" href=\"/signup\">Sign up</a>"),
         }
     }
-    out.push_str("</div></div></nav><main class=\"wrap\">");
-    if let Some(f) = s.flash {
-        out.push_str(&format!("<div class=\"alert success\">{}</div>", escape(f)));
-    }
-    render(s.body, &mut out);
-    out.push_str(&format!(
-        "</main><footer class=\"wrap muted small\">{} · built with Rebecca</footer></body></html>",
-        escape(s.app_name)
-    ));
-    out
+    out.push_str("</div></div></nav>");
 }
-
-pub const CSS: &str = r#"
-*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}
-body{margin:0;font:16px/1.6 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#1c1b22;background:#f7f7fa}
-:root{--bg:#f7f7fa;--card:#fff;--line:#e5e4ec;--muted:#6b6878;--ink:#1c1b22;--soft:color-mix(in srgb,var(--accent) 12%,transparent)}
-@media (prefers-color-scheme:dark){:root{--bg:#121117;--card:#1b1a22;--line:#2c2a36;--muted:#a19dae;--ink:#ecebf2}body{color:var(--ink);background:var(--bg)}}
-.wrap{max-width:1040px;margin:0 auto;padding:0 20px}main.wrap{padding-top:28px;padding-bottom:48px;min-height:70vh}
-a{color:var(--accent)}h1{font-size:2.1rem;line-height:1.15;letter-spacing:-.02em;margin:.2em 0 .5em}h2{font-size:1.35rem;margin:1.4em 0 .6em}
-p{margin:.4em 0 .9em}.muted{color:var(--muted)}.small{font-size:.875rem}.lead{font-size:1.15rem;color:var(--muted);max-width:42em}
-nav.top{background:color-mix(in srgb,var(--card) 92%,transparent);backdrop-filter:blur(10px);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
-nav.top .wrap{display:flex;align-items:center;justify-content:space-between;gap:14px;min-height:60px;flex-wrap:wrap;padding-top:8px;padding-bottom:8px}
-.brand{font-weight:800;font-size:1.1rem;color:var(--ink);text-decoration:none;letter-spacing:-.01em}
-.links{display:flex;align-items:center;gap:16px;flex-wrap:wrap}.links a{color:var(--ink);text-decoration:none;font-weight:500}.links a:hover{color:var(--accent)}
-.links form{margin:0}.who{color:var(--muted);font-size:.9rem}
-.linkish{background:none;border:0;padding:0;font:inherit;font-weight:500;color:var(--ink);cursor:pointer}
-.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;background:var(--accent);color:#fff!important;border:1px solid var(--accent);border-radius:10px;padding:.6em 1.15em;font:inherit;font-weight:600;text-decoration:none;cursor:pointer;touch-action:manipulation;transition:filter .15s,transform .15s}
-.btn:hover{filter:brightness(1.08);transform:translateY(-1px)}.btn:active{transform:translateY(0)}.btn.small{padding:.35em .8em;font-size:.9rem}
-.btn.ghost{background:transparent;color:var(--accent)!important;border-color:color-mix(in srgb,var(--accent) 45%,var(--line))}.btn.danger{background:#d6334a;border-color:#d6334a}
-.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:22px;box-shadow:0 1px 2px rgba(0,0,0,.04);transition:border-color .15s,box-shadow .15s}
-.card:hover{border-color:color-mix(in srgb,var(--accent) 30%,var(--line));box-shadow:0 6px 20px -12px rgba(0,0,0,.18)}
-.card>:first-child{margin-top:0}.card>:last-child{margin-bottom:0}.card h1,.card h2{font-size:1.2rem;margin:.1em 0 .4em}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:18px;margin:16px 0}
-.row{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:12px 0}.row>h1,.row>h2{margin:0;flex:1;min-width:140px}.row .form{display:inline-flex;margin:0;max-width:none;gap:0}.inline-link{margin-left:.35em}.stack{display:grid;gap:14px;margin:12px 0}
-.narrow{max-width:440px;margin:24px auto}.box{padding:16px;border-radius:12px;background:var(--soft)}.spacer{height:24px}hr{border:0;border-top:1px solid var(--line);margin:28px 0}
-.section{margin:28px 0}
-.hero{padding:28px 28px;margin-bottom:18px;border-radius:20px;background:radial-gradient(circle at top right,color-mix(in srgb,var(--accent) 18%,transparent),transparent 58%),var(--card);border:1px solid var(--line)}
-.hero h1{font-size:clamp(1.85rem,4.5vw,2.6rem);margin:.15em 0 .25em}
-.list{padding-left:1.2em}.list li{margin:.3em 0}
-.badge{display:inline-block;font-size:.78rem;font-weight:600;padding:.2em .75em;border-radius:99px;background:var(--soft);color:var(--accent)}
-.badge.success{background:#e3f6ea;color:#18794e}.badge.danger{background:#fde7ea;color:#c22f45}.badge.warning{background:#fff4d6;color:#946200}
-.alert{padding:12px 16px;border-radius:12px;margin:0 0 18px;background:var(--soft);border:1px solid color-mix(in srgb,var(--accent) 30%,transparent)}
-.alert.success{background:#e3f6ea;border-color:#b5e5c7;color:#14593a}.alert.danger{background:#fde7ea;border-color:#f6bcc5;color:#8d1d2f}.alert.warning{background:#fff4d6;border-color:#f3dc9b;color:#6b4a00}
-.empty{text-align:center;padding:40px 20px;border:2px dashed var(--line);border-radius:16px;color:var(--muted)}
-.stat{display:flex;flex-direction:column;padding:18px;background:var(--card);border:1px solid var(--line);border-radius:14px}
-.stat-value{font-size:clamp(1.6rem,4vw,2.1rem);font-weight:800;letter-spacing:-.02em;font-variant-numeric:tabular-nums}.stat-label{color:var(--muted);font-size:.9rem}
-.progress-wrap{display:grid;gap:8px;margin:14px 0}.progress-label{display:flex;justify-content:space-between;gap:12px;font-size:.9rem;font-weight:600;font-variant-numeric:tabular-nums}
-.progress-track{height:12px;border-radius:999px;background:var(--soft);overflow:hidden;border:1px solid color-mix(in srgb,var(--accent) 20%,transparent)}
-.progress-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,var(--accent),color-mix(in srgb,var(--accent) 62%,#ec4899));transition:width .25s ease}
-.avatar{display:inline-grid;place-items:center;width:36px;height:36px;border-radius:50%;background:var(--accent);color:#fff;font-weight:700;font-size:.85rem}
-img{max-width:100%;border-radius:12px}pre{background:#16151c;color:#ecebf2;padding:14px 16px;border-radius:12px;overflow:auto;font-size:.9rem}
-code{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:.9em}
-blockquote{margin:16px 0;padding:6px 18px;border-left:4px solid var(--accent);color:var(--muted)}
-.table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:14px;background:var(--card)}table{border-collapse:collapse;width:100%}
-th,td{text-align:left;padding:10px 14px;border-bottom:1px solid var(--line)}th{font-size:.85rem;color:var(--muted);font-weight:600}tr:last-child td{border-bottom:0}
-.form{display:grid;gap:14px;max-width:560px;margin:12px 0}.field{display:grid;gap:6px;font-weight:600;font-size:.95rem}
-.field input,.field textarea,.field select{font:inherit;font-weight:400;padding:.65em .8em;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink)}
-.field input:focus,.field textarea:focus,.field select:focus{outline:2px solid var(--soft);border-color:var(--accent)}
-.field input[type=checkbox]{width:20px;height:20px;justify-self:start}.field.invalid input,.field.invalid textarea{border-color:#d6334a}
-.error{color:#d6334a;font-weight:500}.form .btn{justify-self:start}
-.debug{margin:18px 0;border:1px dashed #b38600;border-radius:12px;background:#fffbea;color:#4d3a00}.debug summary{padding:8px 14px;cursor:pointer;font-weight:600}.debug pre{margin:0;border-radius:0 0 12px 12px}
-footer.wrap{padding:24px 20px 40px;border-top:1px solid var(--line)}
-@media (prefers-color-scheme:dark){
-.badge.success{background:#123322;color:#6ee7a8}.badge.danger{background:#3b1620;color:#fca5b5}.badge.warning{background:#3a2c09;color:#fcd34d}
-.alert.success{background:#123322;border-color:#1e5638;color:#a7f3d0}.alert.danger{background:#3b1620;border-color:#6a2234;color:#fecdd3}.alert.warning{background:#3a2c09;border-color:#664d0f;color:#fde68a}
-.debug{background:#2b230b;border-color:#8a6a00;color:#fde68a}
-}
-@media (max-width:640px){
-.wrap{padding:0 14px}main.wrap{padding-top:18px;padding-bottom:36px}
-nav.top .wrap{gap:10px;min-height:54px}.links{gap:12px;font-size:.95rem}
-.hero{padding:28px 20px;border-radius:16px}.card{padding:18px;border-radius:14px}
-.btn{min-height:44px;padding:.55em 1em}.row{gap:8px}.grid{gap:12px}
-.stat{padding:14px}th,td{padding:8px 10px;font-size:.92rem}
-}
-"#;
 
 #[cfg(test)]
 mod tests {

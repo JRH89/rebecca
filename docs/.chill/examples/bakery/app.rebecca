@@ -1,0 +1,151 @@
+#define CHILL
+
+app { name: "Crumb & Co", footer: "Baked with Rebecca, before sunrise." }
+nav { "Menu": "/#menu", "Order": "/order", "Kitchen": "/orders" }
+
+model Bake {
+  name: text required
+  about: text
+  price: number required
+  kind: choice("bread", "pastry", "cake") = "bread"
+  sold_out: bool
+}
+
+model Order {
+  name: text required
+  bake: Bake
+  boxes: number = 1
+  note: longtext
+  status: choice("new", "baking", "ready") = "new"
+}
+
+// The menu, the first time the app starts.
+unless Bake.count() {
+  Bake.create name: "Country loaf", price: 7.5, about: "Three days of patience, one crackly crust."
+  Bake.create name: "Seeded rye", price: 8, about: "Dark, chewy and good for you. Probably."
+  Bake.create name: "Morning bun", price: 4.25, kind: "pastry", about: "Orange sugar, all the way through."
+  Bake.create name: "Almond croissant", price: 5, kind: "pastry", about: "Twice baked. Gone by ten.", sold_out: true
+  Bake.create name: "Honey cake", price: 32, kind: "cake", about: "Eight layers. Feeds eight, or two."
+  Bake.create name: "Plum galette", price: 26, kind: "cake", about: "Whatever the plum tree says today."
+}
+
+fn bake_card($bake) {
+  card.bake {
+    row.between {
+      badge.kind $bake.kind
+      strong money($bake.price)
+    }
+    subheading $bake.name
+    muted $bake.about
+    if $bake.sold_out {
+      badge "Sold out today", "warning"
+    } else {
+      button.small "Order one", to: "/order?bake={$bake.id}"
+    }
+  }
+}
+
+get "/" {
+  $kind = $query.kind
+  $bakes = Bake.all().filter(not $kind or .kind == $kind)
+  page "Fresh this morning" {
+    hero.big.sunrise "Bread worth waking up for.", "Baked at four, on the shelf by seven, gone by noon." {
+      row {
+        button.big "See the menu", to: "#menu"
+        button.big.ghost "How it works", to: "#how"
+      }
+    }
+    section "Today's bake", id: "menu" {
+      row {
+        for $k in ["", "bread", "pastry", "cake"] {
+          link.pill capitalize($k or "everything"), to: $k ? "/?kind={$k}#menu" : "/#menu", bold: $k == ($kind ?? "")
+        }
+      }
+      grid {
+        for $bake in $bakes { bake_card($bake) }
+      }
+    }
+    section "How it works", id: "how" {
+      columns 3 {
+        for $i, $step in ["Pick something", "Leave your name", "Come by after seven"] {
+          box.step {
+            stat "Step {$i + 1}", $step
+          }
+        }
+      }
+    }
+    details "Do you deliver?" { "Only to people on our street. Hello, Marge." }
+    details "Is it gluten free?" { "It is the opposite of gluten free." }
+  }
+}
+
+get "/order" {
+  page "Order" {
+    narrow {
+      card {
+        heading "Order for tomorrow"
+        order_form({ bake: $query.bake, boxes: 1 })
+      }
+    }
+  }
+}
+
+fn order_form($order) {
+  form "/order", record: $order {
+    field "name", "Your name", placeholder: "Marge"
+    select "bake", options: Bake.where(not .sold_out)
+    field "boxes", "How many?", type: "number"
+    textarea "note", placeholder: "Extra crusty, please"
+    submit "Place the order"
+  }
+}
+
+post "/order" {
+  $order = Order.create($form)
+  if $order.errors {
+    status 422
+    page "Order" { narrow { card { heading "Almost there", order_form($order) } } }
+    return
+  }
+  redirect "/", "Thanks, {$order.name}! See you after seven."
+}
+
+get "/orders" {
+  page "Kitchen" {
+    row.between {
+      heading "Kitchen"
+      popup "Add to the menu" {
+        subheading "Something new"
+        form Bake, to: "/bakes"
+      }
+    }
+    columns 3 {
+      for $status in ["new", "baking", "ready"] {
+        stack {
+          subheading capitalize($status)
+          for $o in Order.where({ status: $status }) {
+            card.ticket {
+              strong "{$o.boxes} × {$o.bake?.name ?? "surprise"}"
+              small "{$o.name}, {ago($o.created_at)}"
+              if $o.note { muted "“{$o.note}”" }
+              if $status != "ready" {
+                button.small "Next", post: "/orders/{$o.id}/next", tone: "soft"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+post "/bakes" {
+  $bake = Bake.create($form)
+  redirect "/orders", $bake.errors ? "That needs a name and a price." : "{$bake.name} is on the menu."
+}
+
+post "/orders/:id/next" {
+  $order = Order.find($id) or not_found()
+  $order.update status: match $order.status { "new" => "baking", else => "ready" }
+  redirect "/orders"
+}

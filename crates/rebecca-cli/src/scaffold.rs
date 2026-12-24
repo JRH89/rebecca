@@ -3,7 +3,143 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rebecca_core::chill::parser::FIELD_TYPES;
+use rebecca_core::chill::ast::{ModelDef, Stmt};
+use rebecca_core::chill::parser::{parse, FIELD_TYPES};
+use rebecca_core::chill::resource::{self, plural, snake};
+
+const STARTER: &str = r##"#define CHILL
+
+app { name: "APP_NAME" }
+nav "Home", "/"
+nav "About", "/about"
+
+model Counter {
+  count: number = 0
+  clicks: number = 0
+}
+
+fn mood($count) {
+  match {
+    $count < 0 => "Negative vibes"
+    $count == 0 => "Ready to click"
+    $count < 10 => "Warming up"
+    $count < 25 => "Getting spicy"
+    $count < 50 => "On fire"
+    else => "Certified Rebecca Enjoyer"
+  }
+}
+
+get "/" {
+  $counter = Counter.first() ?? { count: 0, clicks: 0 }
+
+  page "Home" {
+    hero.big.welcome "Hello from APP_NAME.", "Change this line, save the file, and watch the page update itself." {
+      row {
+        button.big "Read about it", to: "/about"
+      }
+    }
+
+    card {
+      row.between {
+        subheading "Persistent Counter"
+        badge mood($counter.count)
+      }
+      progress max(0, $counter.count) % 25, max: 25, label: "Next milestone"
+      row {
+        for $by in [-5, -1, 1, 5] {
+          button $by > 0 ? "+{$by}" : $by, post: "/count?by={$by}", tone: $by < 0 ? "ghost" : ""
+        }
+        button "Reset", post: "/count?by=reset", tone: "ghost"
+      }
+      small "Every click is saved. Restart the server and it's still here."
+    }
+
+    grid {
+      stat "Current count", $counter.count
+      stat "Total clicks", $counter.clicks
+      stat "Lines of CSS", 0
+    }
+
+    section "What next?" {
+      columns 3 {
+        card.next {
+          strong "Save some data"
+          "Describe a Note with model, then write resource Note. You get pages to list, add, edit and delete them."
+        }
+        card.next {
+          strong "Change the look"
+          "Open look.rebecca and try theme midnight. The command rebecca styles shows everything you can write."
+        }
+        card.next {
+          strong "Let people log in"
+          "Write the word auth on a line of its own. That's all of it."
+        }
+      }
+    }
+  }
+}
+
+post "/count" {
+  $counter = Counter.first() ?? Counter.create({})
+  $counter.update {
+    count: $query.by == "reset" ? 0 : $counter.count + num($query.by),
+    clicks: $counter.clicks + 1,
+  }
+  redirect "/"
+}
+
+get "/about" {
+  page "About" {
+    narrow {
+      heading "About APP_NAME"
+      "This whole app is a few .rebecca files: pages, data, forms and styles in one language."
+      details "Where's the JavaScript?" { "There isn't any. Every button is a plain form that works on any browser." }
+      details "Where's the database?" { "In db/app.log. It's a text file, so you can read it." }
+      details "How do I see every command?" { "Run rebecca chill in a terminal." }
+      spacer
+      button "Back home", to: "/"
+    }
+  }
+}
+"##;
+
+const LOOK: &str = r##"#define CHILL
+
+// Everything about how the app looks. Run `rebecca styles` to see what you can write here.
+
+theme {
+  color: purple
+  radius: 16
+}
+
+style welcome {
+  background: gradient(purple, magenta)
+  shadow: big
+  button { background: white, color: ink, border: none }
+}
+
+style next {
+  hover { lift: 4 }
+}
+"##;
+
+const TESTS: &str = r##"#define CHILL
+
+// Run these with `rebecca test`. Each one starts with an empty database.
+
+test "clicking counts" {
+  expect "Ready to click" in visit("/")
+  send "/count?by=5"
+  expect "Warming up" in visit("/")
+  expect Counter.first().count == 5
+}
+
+test "every page works" {
+  for $path in ["/", "/about"] {
+    expect visit($path).status == 200
+  }
+}
+"##;
 
 pub struct Field {
     pub name: String,
@@ -49,35 +185,6 @@ pub fn parse_field(spec: &str) -> Result<Field, String> {
         }
     }
     Ok(f)
-}
-
-pub fn plural(word: &str) -> String {
-    if word.ends_with('y')
-        && !word.ends_with("ey")
-        && !word.ends_with("ay")
-        && !word.ends_with("oy")
-    {
-        format!("{}ies", &word[..word.len() - 1])
-    } else if word.ends_with('s')
-        || word.ends_with('x')
-        || word.ends_with("ch")
-        || word.ends_with("sh")
-    {
-        format!("{word}es")
-    } else {
-        format!("{word}s")
-    }
-}
-
-fn snake(name: &str) -> String {
-    let mut out = String::new();
-    for (i, c) in name.chars().enumerate() {
-        if c.is_ascii_uppercase() && i > 0 {
-            out.push('_');
-        }
-        out.push(c.to_ascii_lowercase());
-    }
-    out
 }
 
 fn words(name: &str) -> String {
@@ -135,133 +242,10 @@ pub fn new_app(name: &str) -> Result<Vec<String>, String> {
             .replace(['-', '_'], " "),
     );
     let mut made = Vec::new();
-    write_new(
-        &root.join("app.rebecca"),
-        &format!(
-            r##"#define CHILL
-
-app({{ name: "{title}", color: "purple" }})
-nav("Home", "/")
-nav("About", "/about")
-
-model Counter {{
-  count: number
-  clicks: number
-}}
-
-fn load_counter() {{
-  $c = Counter.first()
-  unless $c {{
-    return {{ count: 0, clicks: 0 }}
-  }}
-  return $c
-}}
-
-fn mood($count) {{
-  if $count < 0 {{ return "Negative vibes" }}
-  if $count == 0 {{ return "Ready to click" }}
-  if $count < 10 {{ return "Warming up" }}
-  if $count < 25 {{ return "Getting spicy" }}
-  if $count < 50 {{ return "On fire" }}
-  return "Certified Rebecca Enjoyer"
-}}
-
-get "/" {{
-  $counter = load_counter()
-  $count = $counter.count
-  $clicks = $counter.clicks
-  $goal = 25
-  $bar = $count > 0 ? ($count % $goal == 0 ? $goal : $count % $goal) : 0
-  $tone = $count < 0 ? "danger" : ($count >= 10 ? "success" : "")
-
-  page("Home") {{
-    hero("{title}", "Full-stack Rebecca: persistent database, CSRF-protected forms, mobile-responsive layout, and zero JavaScript.") {{
-      row {{
-        badge("Zero JS · Persistent DB", "success")
-        button("About", "/about", "ghost")
-      }}
-    }}
-
-    card {{
-      row {{
-        subheading("Persistent Counter")
-        badge(mood($count), $tone)
-      }}
-      progress($bar, $goal, "Progress to next milestone")
-      row {{
-        form("/count?by=-5") {{ submit("−5", "ghost") }}
-        form("/count?by=-1") {{ submit("−1", "ghost") }}
-        form("/count?by=reset") {{ submit("Reset", "ghost") }}
-        form("/count?by=1") {{ submit("+1") }}
-        form("/count?by=5") {{ submit("+5") }}
-      }}
-      small("Refresh the page or restart the server — every click is persisted to db/app.log.")
-    }}
-
-    grid {{
-      stat("Current count", str($count))
-      stat("Total clicks", str($clicks))
-      stat("Current time", date(now(), "%H:%M"))
-      stat("Stack", "Zero JS")
-    }}
-
-    spacer()
-
-    grid {{
-      card {{
-        subheading("Add a resource")
-        muted("Run: rebecca generate resource Post title:text:required body:longtext")
-      }}
-      card {{
-        subheading("Turn on login")
-        muted("Run: rebecca generate auth")
-      }}
-      card {{
-        subheading("Open the TUI IDE")
-        muted("Run: rebecca edit — file tree, tabs, fuzzy finder, routes & DB panel.")
-      }}
-    }}
-  }}
-}}
-
-post "/count" {{
-  $existing = Counter.first()
-  $cur = $existing ? $existing.count : 0
-  $clicks = $existing ? $existing.clicks + 1 : 1
-  $by = $query.by
-
-  if $by == "reset" {{
-    $next = 0
-  }} else {{
-    $delta = num($by)
-    $next = $delta != null ? $cur + $delta : $cur + 1
-  }}
-
-  if $existing {{
-    Counter.update($existing.id, {{ count: $next, clicks: $clicks }})
-  }} else {{
-    Counter.create({{ count: $next, clicks: $clicks }})
-  }}
-
-  redirect("/")
-}}
-
-get "/about" {{
-  page("About") {{
-    heading("About {title}")
-    text("Rebecca apps are just .rebecca files. Routes, pages, forms, uploads, auth and data — all in one zero-dependency language.")
-    card {{
-      subheading("Why no JavaScript?")
-      muted("Every button on the home page submits a CSRF-protected POST to the server, persists to db/app.log, and redirects back in ~1ms. It works on every phone and browser.")
-    }}
-    spacer()
-    button("Back home", "/")
-  }}
-}}
-"##
-        ),
-        &mut made,
-    )?;
+    let starter = STARTER.replace("APP_NAME", &title);
+    write_new(&root.join("app.rebecca"), &starter, &mut made)?;
+    write_new(&root.join("look.rebecca"), LOOK, &mut made)?;
+    write_new(&root.join("tests.rebecca"), TESTS, &mut made)?;
     write_new(&root.join(".gitignore"), "db/\n", &mut made)?;
     write_new(&root.join("public/.keep"), "", &mut made)?;
     fs::create_dir_all(root.join("app")).map_err(|e| e.to_string())?;
@@ -308,9 +292,9 @@ pub fn generate_page(root: &Path, raw: &str) -> Result<Vec<String>, String> {
             r#"#define CHILL
 
 get "/{path}" {{
-  page("{title}") {{
-    heading("{title}")
-    text("This page lives in app/{name}.rebecca.")
+  page "{title}" {{
+    heading "{title}"
+    "This page lives in app/{name}.rebecca."
   }}
 }}
 "#,
@@ -356,202 +340,94 @@ pub fn generate_resource(root: &Path, raw: &str, fields: &[Field]) -> Result<Vec
     }
     let name = model_name(raw)?;
     let auth = app_has_auth(root);
-    let one = snake(&name);
-    let many = plural(&one);
-    let path = format!("/{}", many.replace('_', "-"));
-    let label = words(&name);
-    let labels = plural(&label);
-    let title_field = fields
-        .iter()
-        .find(|f| matches!(f.ty.as_str(), "text" | "email" | "url"))
-        .map(|f| f.name.clone());
-    let title_of = |v: &str| {
-        title_field
-            .as_ref()
-            .map(|t| format!("${v}.{t}"))
-            .unwrap_or_else(|| format!("\"{} #{{${v}.id}}\"", capitalize(&label)))
-    };
-    let summary = fields
-        .iter()
-        .find(|f| f.ty == "longtext")
-        .map(|f| f.name.clone());
-    let guard = if auth { "  require_login()\n" } else { "" };
-    let mine = |v: &str| {
-        if auth {
-            format!("  if ${v}.owner.id != current_user().id {{\n    redirect(\"{path}\", \"That isn't yours.\")\n  }}\n")
-        } else {
-            String::new()
-        }
-    };
-    let set_owner = if auth {
-        "  $form.owner = current_user()\n"
-    } else {
-        ""
-    };
-
-    let mut details = String::new();
-    for f in fields {
-        if Some(&f.name) == title_field.as_ref() {
-            continue;
-        }
-        let line = match f.ty.as_str() {
-            "longtext" => format!("    text(${one}.{})\n", f.name),
-            "bool" => format!("    badge(${one}.{n} ? \"{l}\" : \"Not {low}\", ${one}.{n} ? \"success\" : \"\")\n", n = f.name, l = capitalize(&words(&f.name)), low = words(&f.name)),
-            "url" => format!("    link(${one}.{n}, ${one}.{n})\n", n = f.name),
-            "password" => continue,
-            ty if ty.starts_with(|c: char| c.is_ascii_uppercase()) => format!("    muted(\"{}: {{${one}.{}.id}}\")\n", capitalize(&words(&f.name)), f.name),
-            _ => format!("    muted(\"{}: {{${one}.{}}}\")\n", capitalize(&words(&f.name)), f.name),
-        };
-        details.push_str(&line);
-    }
-    let card_summary = summary
-        .as_ref()
-        .map(|s| format!("          muted(truncate(${one}.{s}, 120))\n"))
-        .unwrap_or_default();
-    let owner_line = if auth {
-        format!("    small(\"Added by {{${one}.owner.email}} · {{ago(${one}.created_at)}}\")\n")
-    } else {
-        format!("    small(\"Added {{ago(${one}.created_at)}}\")\n")
-    };
-    let edit_buttons = if auth {
-        format!("    if logged_in() and ${one}.owner.id == current_user().id {{\n      row {{\n        button(\"Edit\", \"{path}/{{${one}.id}}/edit\", \"ghost\")\n        form(\"{path}/{{${one}.id}}/delete\") {{ submit(\"Delete\", \"danger\") }}\n      }}\n    }}\n")
-    } else {
-        format!("    row {{\n      button(\"Edit\", \"{path}/{{${one}.id}}/edit\", \"ghost\")\n      form(\"{path}/{{${one}.id}}/delete\") {{ submit(\"Delete\", \"danger\") }}\n    }}\n")
-    };
-
-    let code = format!(
-        r#"#define CHILL
-
-{model}
-// Every {label}, newest first
-get "{path}" {{
-  ${many} = {name}.latest()
-  page("{Labels}") {{
-    row {{
-      heading("{Labels}")
-      button("New {label}", "{path}/new")
-    }}
-    if len(${many}) == 0 {{
-      empty("No {labels} yet. Add the first one.")
-    }}
-    grid {{
-      for ${one} in ${many} {{
-        card {{
-          subheading({card_title})
-{card_summary}          link("Open", "{path}/{{${one}.id}}")
-        }}
-      }}
-    }}
-  }}
-}}
-
-get "{path}/new" {{
-{guard}  page("New {label}") {{
-    heading("New {label}")
-    form({name}, "{path}")
-  }}
-}}
-
-post "{path}" {{
-{guard}{set_owner}  ${one} = {name}.create($form)
-  if ${one}.errors {{
-    status(422)
-    page("New {label}") {{
-      heading("New {label}")
-      form({name}, "{path}", ${one})
-    }}
-    return
-  }}
-  redirect("{path}/{{${one}.id}}", "{Label} created.")
-}}
-
-get "{path}/:id" {{
-  ${one} = {name}.find($id)
-  unless ${one} {{
-    not_found()
-  }}
-  page({show_title}) {{
-    heading({show_title})
-{details}{owner_line}{edit_buttons}    link("All {labels}", "{path}")
-  }}
-}}
-
-get "{path}/:id/edit" {{
-{guard}  ${one} = {name}.find($id)
-  unless ${one} {{
-    not_found()
-  }}
-{mine_edit}  page("Edit {label}") {{
-    heading("Edit {label}")
-    form({name}, "{path}/{{${one}.id}}", ${one})
-  }}
-}}
-
-post "{path}/:id" {{
-{guard}  ${one} = {name}.find($id)
-  unless ${one} {{
-    not_found()
-  }}
-{mine_update}  $saved = {name}.update(${one}.id, $form)
-  if $saved.errors {{
-    status(422)
-    page("Edit {label}") {{
-      heading("Edit {label}")
-      form({name}, "{path}/{{${one}.id}}", $saved)
-    }}
-    return
-  }}
-  redirect("{path}/{{${one}.id}}", "Saved.")
-}}
-
-post "{path}/:id/delete" {{
-{guard}  ${one} = {name}.find($id)
-  unless ${one} {{
-    not_found()
-  }}
-{mine_delete}  {name}.delete(${one}.id)
-  redirect("{path}", "{Label} deleted.")
-}}
-"#,
-        model = model_block(&name, fields, auth),
-        Labels = capitalize(&labels),
-        Label = capitalize(&label),
-        card_title = title_of(&one),
-        show_title = title_of(&one),
-        mine_edit = mine(&one),
-        mine_update = mine(&one),
-        mine_delete = mine(&one),
-    );
+    let model = model_block(&name, fields, auth);
+    let def = models(&model).remove(0);
+    let (path, label) = resource::path_and_label(&name);
     let mut made = Vec::new();
     write_new(
-        &root.join("app").join(format!("{many}.rebecca")),
-        &code,
+        &root
+            .join("app")
+            .join(format!("{}.rebecca", plural(&snake(&name)))),
+        &format!("#define CHILL\n\n{model}\n{}", resource::code(&def, auth)),
         &mut made,
     )?;
-    if let Some(note) = add_nav(root, &capitalize(&labels), &path)? {
+    if let Some(note) = add_nav(root, &label, &path)? {
         made.push(note);
     }
     Ok(made)
 }
 
-/// Add `nav("Posts", "/posts")` to app.rebecca so the new pages show up in the top bar.
+fn models(source: &str) -> Vec<ModelDef> {
+    parse(source)
+        .program
+        .into_iter()
+        .filter_map(|s| match s {
+            Stmt::Model(m) => Some(m),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Write out the pages behind `resource Post`, ready to edit. They take over from the built-in
+/// ones, so the `resource` line can stay.
+pub fn eject(root: &Path, raw: &str) -> Result<Vec<String>, String> {
+    let name = model_name(raw)?;
+    let found = rebecca_core::chill::web::app_files(root)
+        .iter()
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .flat_map(|text| models(&text))
+        .find(|m| m.name == name);
+    let Some(def) = found else {
+        return Err(format!("There's no `model {name}` in this app."));
+    };
+    let mut made = Vec::new();
+    write_new(
+        &root
+            .join("app")
+            .join(format!("{}_pages.rebecca", snake(&name))),
+        &format!(
+            "#define CHILL\n\n{}",
+            resource::code(&def, app_has_auth(root))
+        ),
+        &mut made,
+    )?;
+    // The new file answers those addresses now, so `resource Post` and its nav link go.
+    let word = format!("resource {name}");
+    for file in rebecca_core::chill::web::app_files(root) {
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        if !text.lines().any(|l| l.trim() == word) {
+            continue;
+        }
+        let kept: Vec<&str> = text.lines().filter(|l| l.trim() != word).collect();
+        fs::write(&file, kept.join("\n") + "\n").map_err(|e| e.to_string())?;
+        made.push(format!("{} (took out `{word}`)", file.display()));
+        let (path, label) = resource::path_and_label(&name);
+        made.extend(add_nav(root, &label, &path)?);
+    }
+    Ok(made)
+}
+
+/// Add `nav "Posts", "/posts"` to app.rebecca so the new pages show up in the top bar.
 fn add_nav(root: &Path, label: &str, path: &str) -> Result<Option<String>, String> {
     let app = root.join("app.rebecca");
     let Ok(text) = fs::read_to_string(&app) else {
         return Ok(None);
     };
-    let line = format!("nav(\"{label}\", \"{path}\")");
-    if text.contains(&line) {
+    let line = format!("nav \"{label}\", \"{path}\"");
+    if text.contains(&line) || text.contains(&format!("nav(\"{label}\", \"{path}\")")) {
         return Ok(None);
     }
     let mut lines: Vec<String> = text.lines().map(String::from).collect();
     let at = lines
         .iter()
         .rposition(|l| {
-            l.trim_start().starts_with("nav(")
-                || l.trim_start().starts_with("app(")
-                || l.trim() == "auth"
-                || l.trim() == "#define CHILL"
+            let l = l.trim();
+            // `app { ... }` over several lines can't have a line put inside it.
+            ["nav ", "nav(", "app(", "app "]
+                .iter()
+                .any(|start| l.starts_with(start) && !l.ends_with(['{', '(']))
+                || l == "auth"
+                || l == "#define CHILL"
         })
         .map_or(0, |i| i + 1);
     lines.insert(at, line);
@@ -565,7 +441,6 @@ fn add_nav(root: &Path, label: &str, path: &str) -> Result<Option<String>, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rebecca_core::chill::parser::parse;
 
     fn temp() -> PathBuf {
         let p = std::env::temp_dir().join(format!(
@@ -610,7 +485,7 @@ mod tests {
             }
             assert!(fs::read_to_string(app.join("app.rebecca"))
                 .unwrap()
-                .contains("nav(\"Posts\", \"/posts\")"));
+                .contains("nav \"Posts\", \"/posts\""));
             fs::remove_dir_all(dir).ok();
         }
     }
@@ -697,5 +572,34 @@ mod tests {
         assert!(parse_field("x:blob").is_err());
         assert_eq!(plural("story"), "stories");
         assert_eq!(plural("box"), "boxes");
+    }
+
+    #[test]
+    fn ejecting_a_resource_leaves_the_same_app() {
+        let dir = temp();
+        let app = dir.join("shop");
+        new_app(app.to_str().unwrap()).unwrap();
+        let songs = app.join("songs.rebecca");
+        fs::write(
+            &songs,
+            "#define CHILL\nmodel Song { name: text required }\nresource Song\n",
+        )
+        .unwrap();
+        let addresses = |app: &Path| {
+            let app = rebecca_core::chill::web::App::open_for_tests(app)
+                .unwrap_or_else(|e| panic!("{e}"));
+            let mut all: Vec<_> = app.routes().into_iter().map(|(m, p, _)| (m, p)).collect();
+            all.sort();
+            all
+        };
+        let before = addresses(&app);
+        eject(&app, "Song").unwrap();
+        assert_eq!(addresses(&app), before);
+        let left = fs::read_to_string(&songs).unwrap();
+        assert_eq!(left, "#define CHILL\nmodel Song { name: text required }\n");
+        let main = fs::read_to_string(app.join("app.rebecca")).unwrap();
+        assert!(main.contains("nav \"Songs\", \"/songs\""), "{main}");
+        assert!(eject(&app, "Nothing").is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

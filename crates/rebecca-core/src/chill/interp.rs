@@ -8,6 +8,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use super::ast::*;
+use super::chart::Wish;
 use super::db::{now_secs, row_get, Data, Db, Row, WriteError};
 use super::looks::Looks;
 use super::testing::{ends_with_text, Browser};
@@ -75,6 +76,8 @@ pub struct UploadedFile {
 /// Everything a route handler can see about the current request.
 #[derive(Default)]
 pub struct WebCtx {
+    /// Where the site is, like `https://example.com`.
+    pub site: String,
     pub method: String,
     pub path: String,
     pub params: Vec<(String, String)>,
@@ -102,6 +105,10 @@ pub struct AppConfig {
     pub bare: bool,
     /// `app { footer: "..." }`. Empty means no footer.
     pub footer: Option<String>,
+    /// What search results say about pages that don't describe themselves.
+    pub description: String,
+    /// The language that pages are written in, like `es`.
+    pub language: String,
 }
 
 pub struct RouteEntry {
@@ -141,6 +148,8 @@ pub struct Interp<'o> {
     pub models: HashMap<String, ModelDef>,
     pub routes: Vec<RouteEntry>,
     pub tests: Vec<(TestDef, Rc<str>)>,
+    /// Work to do again and again, and the file it's in.
+    pub jobs: Vec<(EveryDef, Rc<str>)>,
     pub config: AppConfig,
     pub looks: Looks,
     top: Rc<Env>,
@@ -158,6 +167,8 @@ pub struct Interp<'o> {
     /// `$form`, `$query`, `$params` and `$files`, which functions can use too.
     request: Vec<(&'static str, Value)>,
     pub title: String,
+    /// What a page is about, for search results and shared links, and a picture for them.
+    pub about: (String, String),
     /// Classes and styles for the whole page, from `page.landing "Hi" { ... }`.
     pub page_look: Node,
     pub browser: Option<Box<dyn Browser>>,
@@ -230,12 +241,15 @@ pub const UI_BUILTINS: &[&str] = &[
     "submit",
     "pagination",
     "progress",
+    "chart",
+    "markdown",
     "children",
 ];
 
 /// Values that elements also take by name, and their position: `link "Home", to: "/"`. Any other
 /// name is a style, like `card padding: 20`.
-const OPTIONS: &[(&str, &[(&str, usize)])] = &[
+pub const OPTIONS: &[(&str, &[(&str, usize)])] = &[
+    ("page", &[("description", 1), ("image", 2)]),
     ("link", &[("to", 1), ("href", 1)]),
     ("button", &[("to", 1), ("href", 1), ("tone", 2)]),
     ("submit", &[("tone", 1)]),
@@ -270,6 +284,17 @@ const OPTIONS: &[(&str, &[(&str, usize)])] = &[
     ("checkbox", &[("label", 1), ("value", 2)]),
     ("select", &[("label", 1), ("options", 2), ("value", 3)]),
     ("table", &[("show", 1)]),
+    (
+        "chart",
+        &[
+            ("title", 1),
+            ("type", 2),
+            ("x", 3),
+            ("y", 4),
+            ("count", 5),
+            ("unit", 6),
+        ],
+    ),
     ("form", &[("to", 1), ("record", 2), ("method", 3)]),
 ];
 
@@ -501,6 +526,7 @@ impl<'o> Interp<'o> {
             models: HashMap::new(),
             routes: Vec::new(),
             tests: Vec::new(),
+            jobs: Vec::new(),
             config: AppConfig {
                 name: "My Rebecca App".into(),
                 accent: ACCENTS[0].1.into(),
@@ -518,6 +544,7 @@ impl<'o> Interp<'o> {
             filling: Value::Null,
             request: Vec::new(),
             title: String::new(),
+            about: Default::default(),
             page_look: Node::default(),
             browser: None,
             web: None,
@@ -736,11 +763,16 @@ impl<'o> Interp<'o> {
         }
     }
 
-    /// Run a `test` block with its own variables.
-    pub fn run_test(&mut self, test: &TestDef, file: Rc<str>) -> Result<(), RuntimeError> {
+    /// Give a variable a value from outside.
+    pub fn set(&mut self, name: &str, value: Value) {
+        self.set_var(name, value);
+    }
+
+    /// Run a `test` or `every` block with its own variables.
+    pub fn run_alone(&mut self, body: &Block, file: Rc<str>) -> Result<(), RuntimeError> {
         self.file = file;
         self.env = Rc::new(Env::default());
-        match self.exec_block(&test.body) {
+        match self.exec_block(body) {
             Ok(_) | Err(Unwind::Halt) => Ok(()),
             Err(Unwind::Error(e)) => Err(e),
         }
@@ -1038,6 +1070,7 @@ impl<'o> Interp<'o> {
             Stmt::Theme(def) => self.looks.add_theme(&self.file, def),
             Stmt::Animation(def) => self.looks.add_animation(&self.file, def),
             Stmt::Test(def) => self.tests.push((def.clone(), self.file.clone())),
+            Stmt::Every(def) => self.jobs.push((def.clone(), self.file.clone())),
             Stmt::Expect(e, span) => self.expect(e, *span)?,
         }
         Ok(Flow::Normal)
@@ -1515,8 +1548,11 @@ impl<'o> Interp<'o> {
             .chain(BUILTINS.iter().copied())
             .chain(UI_BUILTINS.iter().copied())
             .collect();
-        let hint = closest(n, names).map(|c| format!("Did you mean `{c}`?"));
-        Err(self.err(span, format!("`{n}` isn't defined."), hint))
+        let hint = closest(n, names).map_or_else(
+            || format!("Text goes in quotes, like \"{n}\". Variables start with `$`, like `${n}`."),
+            |c| format!("Did you mean `{c}`?"),
+        );
+        Err(self.err(span, format!("`{n}` isn't defined."), Some(hint)))
     }
 
     fn binary(&self, op: BinOp, l: Value, r: Value, span: Span) -> R<Value> {
@@ -2352,7 +2388,7 @@ impl<'o> Interp<'o> {
         Ok(n as u64)
     }
 
-    fn model_method(
+    pub(super) fn model_method(
         &mut self,
         model: &str,
         method: &str,
@@ -3192,7 +3228,7 @@ impl<'o> Interp<'o> {
                 )
             })?,
             "ask" => {
-                if self.web.is_some() {
+                if self.web.is_some() || self.declarations_only {
                     return Err(self.err(
                         span,
                         "`ask` reads from the terminal, so it can't be used on a page.",
@@ -3386,6 +3422,8 @@ impl<'o> Interp<'o> {
                                 "name" => self.config.name = v.display(),
                                 "color" | "theme" => {}
                                 "nav" => self.config.bare = !v.truthy(),
+                                "description" => self.config.description = v.display(),
+                                "language" => self.config.language = v.display(),
                                 "footer" => {
                                     self.config.footer = Some(match v {
                                         Value::Bool(_) | Value::Null => String::new(),
@@ -3393,7 +3431,14 @@ impl<'o> Interp<'o> {
                                     });
                                 }
                                 other => {
-                                    let known = ["name", "color", "nav", "footer"];
+                                    let known = [
+                                        "name",
+                                        "color",
+                                        "nav",
+                                        "footer",
+                                        "description",
+                                        "language",
+                                    ];
                                     let hint = closest(other, known).map_or_else(
                                         || format!("It has {}.", known.join(", ")),
                                         |c| format!("Did you mean `{c}`?"),
@@ -3579,7 +3624,7 @@ impl<'o> Interp<'o> {
     }
 
     /// What to sort, group or add up by: a function, or the name of a field.
-    fn each_by(&mut self, items: &[Value], by: &Value, span: Span) -> R<Vec<Value>> {
+    pub(super) fn each_by(&mut self, items: &[Value], by: &Value, span: Span) -> R<Vec<Value>> {
         items
             .iter()
             .enumerate()
@@ -3592,7 +3637,7 @@ impl<'o> Interp<'o> {
             .collect()
     }
 
-    fn member_or_null(&mut self, v: &Value, name: &str, span: Span) -> R<Value> {
+    pub(super) fn member_or_null(&mut self, v: &Value, name: &str, span: Span) -> R<Value> {
         match v {
             Value::Record(r) if r.borrow().get("_model").is_some() => self.member(v, name, span),
             v => Ok(v.get(name)),
@@ -3706,16 +3751,25 @@ impl<'o> Interp<'o> {
                 false
             });
         }
+        // A chart's color is for its bars and lines, not its words.
+        let mut mark = String::new();
+        if name == "chart" {
+            if let Some(i) = named.iter().position(|(n, _, _)| n == "color") {
+                let css = self.inline_style(&[named.remove(i)])?;
+                mark = css.replacen("color:", "--mark:", 1);
+            }
+        }
         let style = if named.is_empty() {
-            String::new()
+            mark
         } else {
-            self.inline_style(&named)?
+            mark + &self.inline_style(&named)?
         };
         let given = |i: usize| args.get(i).filter(|v| !matches!(v, Value::Null));
         let s = |i: usize| given(i).map(Value::display).unwrap_or_default();
         let mut node = match name {
             "page" => {
                 self.title = s(0);
+                self.about = (s(1), s(2));
                 self.page_look = Node {
                     class,
                     style,
@@ -3911,6 +3965,29 @@ impl<'o> Interp<'o> {
                 }
                 table
             }
+            "chart" => {
+                // `chart "Sales", $sales` reads well too.
+                if matches!(args.first(), Some(Value::Str(_))) && args.len() > 1 {
+                    args.swap(0, 1);
+                }
+                let mut rest = args.into_iter();
+                let data = rest.next().unwrap_or_default();
+                let mut next = || rest.next().unwrap_or_default();
+                let wish = Wish {
+                    title: next().display(),
+                    kind: next().display(),
+                    x: next(),
+                    y: next(),
+                    count: next(),
+                    unit: next().display(),
+                };
+                let chart = self.chart(&data, wish, span)?;
+                Node {
+                    chart: Some(Box::new(chart)),
+                    ..Node::new("chart")
+                }
+            }
+            "markdown" => Node::text("markdown", s(0)),
             "pagination" => {
                 let base = s(1);
                 let sep = if base.contains('?') { "&" } else { "?" };
@@ -4012,7 +4089,7 @@ fn article(word: &str) -> &'static str {
     }
 }
 
-fn cell(v: &Value) -> String {
+pub(super) fn cell(v: &Value) -> String {
     match v {
         Value::Bool(true) => "Yes".into(),
         Value::Bool(false) => "No".into(),
@@ -4386,6 +4463,13 @@ print $b.delete(), Book.count()
                 "{e}"
             );
         }
+    }
+
+    #[test]
+    fn a_record_can_follow_a_name_without_brackets() {
+        assert_eq!(run("fn show($r) { print $r.a }\nshow { a: 1 }"), "1\n");
+        assert_eq!(run("fn show($r) { print $r.a }\nshow {\n  a: 2\n}"), "2\n");
+        assert_eq!(run("fn twice() { children }\ntwice { print 3 }"), "3\n");
     }
 
     #[test]

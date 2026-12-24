@@ -4,7 +4,7 @@
 
 use super::ast::{AnimationDef, ModelDef, Stmt, StyleBody, StyleDef, StyleValue, ThemeDef};
 use super::docs::{self, ELEMENT_DOCS, MODEL_DOCS, WORD_DOCS};
-use super::interp::{BUILTINS, UI_BUILTINS};
+use super::interp::{BUILTINS, OPTIONS, UI_BUILTINS};
 use super::parser::{parse, FIELD_TYPES};
 use super::style::color::{Rgb, PALETTE, SHADES};
 use super::style::theme::{Theme, COLORS, KNOBS, PRESETS};
@@ -30,6 +30,58 @@ pub struct Suggestion {
     pub insert: String,
     pub kind: Kind,
     pub detail: String,
+}
+
+/// The element on this line that another setting can go to, as in `chart $sales, |`, and the name
+/// of the setting if the cursor is at its value.
+fn setting(before: &str) -> Option<(&str, Option<&str>)> {
+    let line = before.rsplit('\n').next()?;
+    let end = line.trim_end_matches(is_word).trim_end();
+    let mut words = Vec::new();
+    let mut start = None;
+    let mut quote = None;
+    for (i, c) in line.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, c) if is_word(c) => {
+                start.get_or_insert(i);
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(from) = start.take() {
+            words.push((from, i));
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    for (from, to) in words.into_iter().rev() {
+        let name = &line[from..to];
+        let bare = !line[..from].ends_with(['$', '.']);
+        if to > end.len() || !bare || !UI_BUILTINS.contains(&name) {
+            continue;
+        }
+        let rest = &end[to..];
+        let (mut depth, mut lowest) = (0, 0);
+        for (_, c) in brackets(rest).all {
+            depth += if "{([".contains(c) { 1 } else { -1 };
+            lowest = lowest.min(depth);
+        }
+        let inside = rest.starts_with('(') && depth == 1;
+        if lowest < 0 || depth != 0 && !inside {
+            continue;
+        }
+        if rest.ends_with(',') {
+            return Some((name, None));
+        }
+        let key = rest.strip_suffix(':')?;
+        let key = &key[key.trim_end_matches(is_word).len()..];
+        return Some((name, Some(key)));
+    }
+    None
 }
 
 /// What kind of code the cursor is in.
@@ -345,6 +397,19 @@ impl List {
             });
         }
     }
+    /// `type: `, ready for its value.
+    fn setting(&mut self, name: &str, about: &str) {
+        self.add(name, Kind::Field, about);
+        if let Some(s) = self.0.last_mut().filter(|s| s.label == name) {
+            s.insert = format!("{name}: ");
+        }
+    }
+    fn quoted(&mut self, text: &str, about: &str) {
+        self.add(text, Kind::Style, about);
+        if let Some(s) = self.0.last_mut().filter(|s| s.label == text) {
+            s.insert = format!("\"{text}\"");
+        }
+    }
     fn colors(&mut self, file: &Declared) {
         for c in file.custom_colors() {
             self.add(c, Kind::Color, "from your theme");
@@ -542,6 +607,36 @@ pub fn suggest(text: &str, extra: &[String], line: usize, col: usize) -> Vec<Sug
             }
         }
         Place::Code => {
+            match setting(&before) {
+                Some(("chart", Some("type"))) => {
+                    for (n, about) in super::chart::TYPES {
+                        list.quoted(n, about);
+                    }
+                }
+                Some((_, Some("tone"))) => {
+                    for (n, about) in LOOKS
+                        .iter()
+                        .filter(|(n, _)| matches!(*n, "ghost" | "danger" | "success" | "warning"))
+                    {
+                        list.quoted(n, about);
+                    }
+                }
+                Some((name, None)) => {
+                    let own = OPTIONS.iter().find(|(n, _)| *n == name);
+                    for (option, _) in own.map_or(&[][..], |(_, o)| *o) {
+                        let about = docs::OPTION_DOCS.iter().find(|(n, _)| n == option);
+                        if let Some((_, about)) = about {
+                            list.setting(option, about);
+                        }
+                    }
+                    // Any style works too, once there's a letter to go by.
+                    let styles = props::GROUPS.iter().flat_map(|(_, ps)| ps.iter());
+                    for p in styles.filter(|p| !typed.is_empty() && !p.is_flag()) {
+                        list.setting(p.name, p.about);
+                    }
+                }
+                _ => {}
+            }
             for m in &file.models {
                 list.add(m.name.clone(), Kind::Model, "model");
             }
@@ -775,6 +870,28 @@ mod tests {
 
     /// Editors look at code on every key press, so nothing in here may crash or get stuck, however
     /// broken the code is.
+    #[test]
+    fn settings_of_elements_are_suggested() {
+        let top = |code: &str| {
+            let found = suggest(code, &[], 0, code.chars().count());
+            found.first().map(|s| s.insert.clone()).unwrap_or_default()
+        };
+        for (code, want) in [
+            ("chart $sales, ti", "title: "),
+            ("card { chart { Mon: 3, Tue: 5 }, un", "unit: "),
+            ("chart(Pet.all(), c", "count: "),
+            ("chart $sales, title: \"Hi, you\", ty", "type: "),
+            ("chart $sales, type: l", "\"line\""),
+            ("alert \"No\", tone: d", "\"danger\""),
+            ("link \"Home\", ", "to: "),
+            ("card $x, padd", "padding: "),
+        ] {
+            assert_eq!(top(code), want, "{code}");
+        }
+        assert_ne!(top("$list.push(1), ti"), "title: ");
+        assert_ne!(top("card { $x = [1, ti"), "title: ");
+    }
+
     #[test]
     fn broken_code_never_crashes() {
         let sources = [

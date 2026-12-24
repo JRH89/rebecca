@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use super::ast::{Block, Stmt};
+use super::ast::{Block, EveryDef, Stmt};
 use super::crypto::{constant_time_eq, hex, sha256, token, verify_password};
-use super::db::{row_get, Data, Db};
+use super::db::{now_secs, row_get, Data, Db};
 use super::interp::{Interp, Response, RuntimeError, UploadedFile, WebCtx};
 use super::looks::Look;
 use super::parser::{parse, Diagnostic};
@@ -193,6 +193,9 @@ pub struct App {
     /// The app's styles, compiled on first use and again after an edit.
     look: Mutex<Option<Arc<Look>>>,
     pub dev: bool,
+    /// Keep requests and mistakes out of the terminal. The last mistake is in `take_error`.
+    pub quiet: bool,
+    last_error: Mutex<Option<String>>,
 }
 
 pub struct Request {
@@ -429,6 +432,8 @@ impl App {
             sessions: Mutex::new(HashMap::new()),
             look: Mutex::new(None),
             dev,
+            quiet: false,
+            last_error: Mutex::new(None),
         })
     }
 
@@ -448,6 +453,27 @@ impl App {
 
     fn files(&self) -> Arc<Vec<Source>> {
         self.files.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The last mistake that a page ran into, once.
+    pub fn take_error(&self) -> Option<String> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// Whether something is true about this app, like `visit("/").status == 200`. A question that
+    /// can't be answered is a no. `code` is there to ask about as `$code`.
+    pub fn answers(self: &Arc<Self>, question: &str, code: &str) -> bool {
+        let program = parse(question).program;
+        let mut sink = std::io::sink();
+        let Ok((mut it, _)) = self.interp(&mut sink) else {
+            return false;
+        };
+        it.browser = Some(Box::new(TestBrowser::new(self.clone())));
+        it.set("code", Value::str(code));
+        matches!(it.run_line("question", &program), Ok(Some(v)) if v.truthy())
     }
 
     pub fn db(&self) -> &Arc<Db> {
@@ -470,7 +496,9 @@ impl App {
             Ok(s) => {
                 *self.files.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(s);
                 *self.look.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                eprintln!("\x1b[36m↻ reloaded\x1b[0m");
+                if !self.quiet {
+                    eprintln!("\x1b[36m↻ reloaded\x1b[0m");
+                }
                 Ok(())
             }
             Err(LoadError::Io(e)) => Err(escape(&e)),
@@ -531,6 +559,78 @@ impl App {
             }
         }
         out
+    }
+
+    /// Run the app's `every ... { }` blocks when they're due. Returns if there's nothing to wait
+    /// for, which is never the case in dev mode, where a block can still be added.
+    pub fn run_jobs(&self) {
+        let mut known: Option<Arc<Vec<Source>>> = None;
+        let mut due: Vec<(EveryDef, f64)> = Vec::new();
+        loop {
+            if self.dev {
+                // A mistake shows on the page, and the jobs carry on as they were.
+                let _ = self.reload();
+            }
+            let files = self.files();
+            if !known.as_ref().is_some_and(|k| Arc::ptr_eq(k, &files)) {
+                let now = now_secs();
+                due.clear();
+                let mut sink = std::io::sink();
+                if let Ok((it, _)) = self.interp(&mut sink) {
+                    for (job, _) in it.jobs {
+                        let next = job.next(now);
+                        if self.dev && !self.quiet {
+                            let wait = how_long(next - now);
+                            eprintln!("\x1b[36mevery {}\x1b[0m starts in {wait}", job.words);
+                        }
+                        due.push((job, next));
+                    }
+                }
+                known = Some(files);
+            }
+            if due.is_empty() && !self.dev {
+                return;
+            }
+            for (i, (job, at)) in due.iter_mut().enumerate() {
+                if now_secs() >= *at {
+                    self.run_job(i);
+                    *at = job.next(now_secs());
+                }
+            }
+            let next = due.iter().map(|(_, at)| *at).fold(f64::INFINITY, f64::min);
+            let longest = if self.dev { 1.0 } else { 60.0 };
+            let wait = (next - now_secs()).clamp(0.01, longest);
+            std::thread::sleep(Duration::from_secs_f64(wait));
+        }
+    }
+
+    /// Run one job now. A mistake in it doesn't stop the app.
+    fn run_job(&self, i: usize) {
+        let started = Instant::now();
+        let mut out = std::io::stdout();
+        let Ok((mut it, files)) = self.interp(&mut out) else {
+            return;
+        };
+        let Some((job, file)) = it.jobs.get(i).cloned() else {
+            return;
+        };
+        let run = std::panic::AssertUnwindSafe(|| it.run_alone(&job.body, file));
+        let result = std::panic::catch_unwind(run);
+        if self.quiet {
+            return;
+        }
+        let (color, note) = match &result {
+            Ok(Ok(())) => (32, ""),
+            _ => (31, " didn't finish"),
+        };
+        eprintln!(
+            "\x1b[{color}mevery {}\x1b[0m{note} \x1b[2m{}ms\x1b[0m",
+            job.words,
+            started.elapsed().as_millis()
+        );
+        if let Ok(Err(e)) = &result {
+            eprint!("{}", format_runtime(e, &files));
+        }
     }
 
     fn session(&self, req: &Request) -> (String, Session, bool) {
@@ -783,7 +883,11 @@ impl App {
         match result {
             Ok(r) => r,
             Err((e, files)) => {
-                eprintln!("{}", format_runtime(&e, &files));
+                let error = format_runtime(&e, &files);
+                if !self.quiet {
+                    eprintln!("{error}");
+                }
+                *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
                 if self.dev {
                     let text = files
                         .iter()
@@ -854,7 +958,10 @@ impl App {
                 .filter(|(k, _)| !req.query.iter().any(|(q, _)| q == k))
                 .cloned(),
         );
+        let secure = req.header("X-Forwarded-Proto") == Some("https");
+        let host = req.header("Host").unwrap_or("localhost");
         it.web = Some(WebCtx {
+            site: format!("http{}://{host}", if secure { "s" } else { "" }),
             method: method.to_uppercase(),
             path: req.path.clone(),
             params,
@@ -939,7 +1046,21 @@ impl App {
                     Data::Str(s) => s.clone(),
                     _ => String::new(),
                 });
+            let (description, image) = &it.about;
+            // Other sites need the whole address, not only `/public/cake.jpg`.
+            let image = if image.starts_with('/') {
+                format!("{}{image}", web.site)
+            } else {
+                image.clone()
+            };
             let html = document(&Shell {
+                language: &it.config.language,
+                description: if description.is_empty() {
+                    &it.config.description
+                } else {
+                    description
+                },
+                image: &image,
                 title: &it.title,
                 app_name: &it.config.name,
                 accent: &it.config.accent,
@@ -965,6 +1086,7 @@ impl App {
             Some(Response::NotFound) => {
                 it.take_nodes();
                 it.page_look = Node::default();
+                it.about = Default::default();
                 it.title = "Not found".into();
                 it.push_page_node(
                     Node::text("hero", "Page not found")
@@ -1449,6 +1571,10 @@ pub fn serve(app: Arc<App>, addr: &str) -> std::io::Result<()> {
 }
 
 pub fn serve_listener(app: Arc<App>, listener: TcpListener) -> std::io::Result<()> {
+    let jobs = app.clone();
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || jobs.run_jobs())?;
     let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
@@ -1481,6 +1607,10 @@ pub fn serve_listener(app: Arc<App>, listener: TcpListener) -> std::io::Result<(
                     active.fetch_sub(1, Ordering::SeqCst);
                     return;
                 }
+                if app.quiet {
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                }
                 let color = if resp.status >= 500 {
                     31
                 } else if resp.status >= 400 {
@@ -1505,6 +1635,18 @@ pub fn serve_listener(app: Arc<App>, listener: TcpListener) -> std::io::Result<(
         }
     }
     Ok(())
+}
+
+/// `90` seconds as `2 minutes`.
+fn how_long(seconds: f64) -> String {
+    let (n, unit) = match seconds {
+        s if s < 90.0 => (s, "second"),
+        s if s < 5400.0 => (s / 60.0, "minute"),
+        s if s < 129_600.0 => (s / 3600.0, "hour"),
+        s => (s / 86_400.0, "day"),
+    };
+    let n = n.round().max(1.0);
+    format!("{n} {unit}{}", if n == 1.0 { "" } else { "s" })
 }
 
 /// Makes requests straight to an app, for `test` blocks.
@@ -1607,7 +1749,7 @@ pub fn run_tests(root: &Path, only: &str) -> Result<Vec<TestResult>, String> {
             }
             it.browser = Some(Box::new(TestBrowser::new(app.clone())));
             let place = format!("{file}:{}", def.span.line_one_based());
-            let result = it.run_test(&def, file);
+            let result = it.run_alone(&def.body, file);
             (
                 def.name,
                 place,
@@ -1688,6 +1830,73 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("app.rebecca"), src).unwrap();
         (App::open(&dir, true).unwrap_or_else(|e| panic!("{e}")), dir)
+    }
+
+    #[test]
+    fn pages_describe_themselves() {
+        let (app, dir) = app(
+            "#define CHILL
+             app { name: \"Shop\", description: \"Cakes & more\", language: \"es\" }
+             get \"/\" { page \"Hi\" { } }
+             get \"/cake\" { page \"Cake\", description: \"A \\\"big\\\" one\", image: \"/public/c.jpg\" { } }",
+        );
+        let get = |path: &str| {
+            let resp = app.handle(&Request {
+                method: "GET".into(),
+                path: path.into(),
+                query: vec![],
+                headers: vec![
+                    ("Host".into(), "shop.test".into()),
+                    ("X-Forwarded-Proto".into(), "https".into()),
+                ],
+                body: vec![],
+            });
+            String::from_utf8(resp.body).unwrap()
+        };
+        let home = get("/");
+        assert!(home.contains("<html lang=\"es\">"));
+        assert!(home.contains("name=\"description\" content=\"Cakes &amp; more\""));
+        assert!(!home.contains("og:image"));
+        let cake = get("/cake");
+        assert!(cake.contains("name=\"description\" content=\"A &quot;big&quot; one\""));
+        assert!(cake.contains("og:image\" content=\"https://shop.test/public/c.jpg\""));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn work_repeats_by_the_clock() {
+        let every = |code: &str| match &parse(&format!("every {code} {{ }}")).program[0] {
+            Stmt::Every(e) => e.clone(),
+            other => panic!("{other:?}"),
+        };
+        // Friday 2 January 1970, a little after ten.
+        let now = 86_400.0 + 10.0 * 3600.0 + 125.0;
+        for (code, hours) in [
+            ("hour", 35.0),
+            ("2 hours", 36.0),
+            ("day", 48.0),
+            ("day at \"9:30\"", 57.5),
+            ("day at \"11:00\"", 35.0),
+            ("week", 96.0),
+            ("week at \"9:00\"", 105.0),
+        ] {
+            assert_eq!(every(code).next(now), hours * 3600.0, "{code}");
+        }
+        let ten = every("10 seconds");
+        assert_eq!(ten.next(120.0), 130.0, "never right away again");
+    }
+
+    #[test]
+    fn work_runs_by_itself_and_survives_mistakes() {
+        let (app, dir) = app("#define CHILL
+             model Tick { n: number }
+             every 1 minute { Tick.create n: Tick.count + 1 }
+             every 1 minute { nope() }");
+        app.run_job(0);
+        app.run_job(1);
+        app.run_job(0);
+        assert_eq!(app.db().all("Tick").len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     const NOTES: &str = r#"#define CHILL

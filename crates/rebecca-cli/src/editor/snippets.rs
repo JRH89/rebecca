@@ -48,6 +48,16 @@ pub const SNIPPETS: &[(&str, &str, &str)] = &[
         "test \"$0\" {\n  $page = visit(\"/\")\n  expect $page.status == 200\n}",
         "check that something works",
     ),
+    (
+        "chart",
+        "chart [$0], title: \"\"",
+        "numbers as bars or a line",
+    ),
+    (
+        "every",
+        "every $0 minutes {\n  \n}",
+        "do this again and again",
+    ),
     ("fn", "fn $0() {\n  \n}", "a function"),
     ("if", "if $0 {\n  \n}", "if"),
     ("ife", "if $0 {\n  \n} else {\n  \n}", "if / else"),

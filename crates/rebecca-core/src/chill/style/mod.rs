@@ -78,6 +78,8 @@ pub const ELEMENTS: &[(&str, &str, &str)] = &[
     ("alert", ".alert", ".alert"),
     ("stat", ".stat", ".stat"),
     ("progress", ".progress-track", ".progress-track"),
+    ("chart", ".chart", ".chart"),
+    ("markdown", ".markdown", ".markdown"),
     ("avatar", ".avatar", ".avatar"),
     ("link", "a:not(.btn)", "main a:not(.btn)"),
     ("button", ".btn", ".btn"),

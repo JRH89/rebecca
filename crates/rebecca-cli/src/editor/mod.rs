@@ -4,7 +4,7 @@
 //! (`Ctrl-P`), switchable bottom IDE panel (Output / Problems / Routes / DB), mouse support,
 //! Vim keys, Rebecca highlighting, Tab snippets, completion, and live parser diagnostics.
 
-mod highlight;
+pub mod highlight;
 mod snippets;
 mod term;
 mod workspace;

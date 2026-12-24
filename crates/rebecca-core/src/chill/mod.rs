@@ -3,12 +3,14 @@
 
 pub mod assist;
 pub mod ast;
+pub mod chart;
 pub mod crypto;
 pub mod db;
 pub mod docs;
 pub mod interp;
 pub mod lexer;
 pub mod looks;
+pub mod markdown;
 pub mod parser;
 pub mod resource;
 pub mod style;

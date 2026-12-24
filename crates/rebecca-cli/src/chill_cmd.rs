@@ -1,5 +1,5 @@
 //! The commands people in the know use: `rebecca new`, `generate`, `eject`, `serve`, `test`,
-//! `styles`, `format`, `routes`, `db`, `edit` and `chill`.
+//! `styles`, `format`, `routes`, `db`, `edit`, `learn` and `chill`.
 
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
@@ -149,6 +149,7 @@ pub fn dispatch(cmd: &str, rest: &[String]) -> Option<ExitCode> {
                 Err(e) => fail(e),
             }
         }
+        "learn" => crate::learn::run(rest),
         "edit" | "e" => crate::editor::run(rest.first().map(PathBuf::from)),
         _ => return None,
     })
@@ -396,6 +397,19 @@ pub fn run_file(cmd: &str, path: &Path, source: &str) -> ExitCode {
         .any(|s| matches!(s, Stmt::Route(_) | Stmt::Resource(..)))
     {
         return start(path, 3000, false, true);
+    }
+    // Nothing to visit, but there's work to keep doing.
+    if parsed.program.iter().any(|s| matches!(s, Stmt::Every(_))) {
+        let app = match App::open(path, true) {
+            Ok(app) => app,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        eprintln!("{}", paint("2", "Ctrl+C to stop."));
+        with_room(move || app.run_jobs());
+        return ExitCode::SUCCESS;
     }
     let file = Source {
         path: path.to_path_buf(),

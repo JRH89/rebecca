@@ -3,6 +3,7 @@
 //! Setting only `background` is enough: text, cards, lines and muted text are derived from it, for
 //! light and dark screens separately, so a theme can't end up unreadable.
 
+use super::super::chart::MAX_SERIES;
 use super::color::{named, Paint, Rgb, BLACK, WHITE};
 use super::props;
 use super::{problem, Problem};
@@ -164,6 +165,15 @@ fn at(name: &str) -> Option<usize> {
 fn hex(s: &str) -> Rgb {
     Rgb::hex(s).unwrap_or(BLACK)
 }
+
+/// Colors for charts with several lines or bars. Neighbors stay apart for color-blind readers too,
+/// which depends on this exact order.
+const SERIES_ON_LIGHT: [&str; MAX_SERIES] = [
+    "#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17",
+];
+const SERIES_ON_DARK: [&str; MAX_SERIES] = [
+    "#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23",
+];
 
 /// Fill in every color that wasn't chosen, starting from the background.
 fn derive(chosen: &Chosen, dark: bool) -> Colors {
@@ -451,6 +461,14 @@ fn vars(c: &Colors) -> String {
         ));
     }
     out.push_str(&format!("--on-danger:{};", c[7].ink().css()));
+    let series = if surface.is_dark() {
+        SERIES_ON_DARK
+    } else {
+        SERIES_ON_LIGHT
+    };
+    for (i, color) in series.iter().enumerate() {
+        out.push_str(&format!("--c{}:{color};", i + 1));
+    }
     out
 }
 

@@ -137,6 +137,7 @@ pub const SOFT_KEYWORDS: &[&str] = &[
     "repeat",
     "test",
     "expect",
+    "every",
 ];
 
 struct Lexer<'a> {
